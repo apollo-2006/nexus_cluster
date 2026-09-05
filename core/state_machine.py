@@ -6,10 +6,18 @@ class StateMachine:
         self.kv_store = {}
 
     # append uncommitted entries to the log
-    def append_entry(self, term: int, command: str, key: str, value: str):
+    def append_entry(self, term: int, command: str, key: str, value: str) -> int:
+        """
+        Appends an entry and returns its Raft log index.
+
+        Indices here are 1-based, matching the paper and matching what
+        apply_commits expects. Returning the 0-based list position instead meant
+        that feeding this return value straight back into apply_commits left the
+        most recent entry permanently uncommitted.
+        """
         entry = {"term": term, "cmd": command, "key": key, "val": value}
         self.log.append(entry)
-        return len(self.log) - 1
+        return len(self.log)
 
     # apply committed log entries to the actual database state
     def apply_commits(self, new_commit_index: int):

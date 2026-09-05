@@ -2,6 +2,9 @@ import asyncio
 import json
 from typing import Callable, Awaitable, Optional, Dict, Any
 
+# Every RPC is bounded so that a silently partitioned peer cannot stall an election.
+RPC_TIMEOUT = 0.5
+
 
 class TCPTransport:
     def __init__(self, host: str, port: int):
@@ -37,28 +40,47 @@ class TCPTransport:
         self.server = await asyncio.start_server(handle_client, self.host, self.port)
         print(f"[Transport] Node binding to {self.host}:{self.port}...")
 
-    async def send_rpc(self, target_host: str, target_port: int, payload: str) -> Optional[Dict[str, Any]]:
-        """Opens a TCP socket, transmits the RPC payload, and awaits the response."""
+    async def send_rpc(self, target_host: str, target_port: int, payload: str,
+                       timeout: float = RPC_TIMEOUT) -> Optional[Dict[str, Any]]:
+        """
+        Opens a TCP socket, transmits the RPC payload, and awaits the response.
+
+        The whole exchange is bounded by `timeout`. A refused connection fails
+        fast, but a peer that is partitioned away rather than dead accepts nothing
+        and refuses nothing, so without an explicit bound this coroutine waits
+        forever and the caller's election timer never fires.
+        """
+        writer = None
         try:
-            # Attempt to connect to the peer
-            reader, writer = await asyncio.open_connection(target_host, target_port)
+            async with asyncio.timeout(timeout):
+                # Attempt to connect to the peer
+                reader, writer = await asyncio.open_connection(target_host, target_port)
 
-            # Fire the payload
-            writer.write(payload.encode('utf-8'))
-            await writer.drain()
+                # Fire the payload
+                writer.write(payload.encode('utf-8'))
+                await writer.drain()
 
-            # Await the peer's response
-            data = await reader.read(4096)
+                # Await the peer's response
+                data = await reader.read(4096)
 
-            writer.close()
-            await writer.wait_closed()
-
+            if not data:
+                return None
             return json.loads(data.decode('utf-8'))
 
-        except ConnectionRefusedError:
-            # The target node is dead or partitioned.
-            # We return None so the Raft logic can handle the timeout.
+        except (TimeoutError, asyncio.TimeoutError):
+            # Peer is partitioned or too slow. Treated the same as a dead peer:
+            # return None and let the Raft layer count it as a missing vote.
             return None
-        except asyncio.TimeoutError:
-            # Network latency is too high
+        except (ConnectionRefusedError, OSError):
+            # The target node is down, or the host is unreachable.
             return None
+        except json.JSONDecodeError:
+            # Peer sent something that is not a Raft RPC.
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
