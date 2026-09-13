@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nexus_cluster · Raft you can break</title>
+  <meta name="description" content="Five Raft nodes, written in Python, running in the browser with Pyodide. Crash leaders, partition nodes and watch the log stay consistent.">
+  <link rel="stylesheet" href="demo.css">
+  <style>
+    svg { width: 100%; height: auto; display: block; }
+    .node circle.body { stroke-width: 2; transition: fill .2s, stroke .2s; cursor: pointer; }
+    .node text { font-family: var(--font-mono); text-anchor: middle; pointer-events: none; }
+    .logrow { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .cells { display: flex; gap: 3px; flex-wrap: wrap; }
+    .cell { min-width: 30px; height: 26px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.68rem; display: flex; align-items: center; justify-content: center; padding: 0 4px; border: 1px solid transparent; color: #05080d; }
+    .cell.uncommitted { opacity: 0.45; border-style: dashed; }
+    .events { max-height: 260px; overflow: auto; font-family: var(--font-mono); font-size: 0.78rem; }
+    .events div { padding: 2px 0; border-bottom: 1px solid rgba(28, 39, 53, .5); }
+    .events .leader { color: var(--accent-warm); } .events .candidate { color: var(--accent); }
+    .events .ok { color: var(--ok); } .events .err { color: var(--err); }
+    .loading { font-family: var(--font-mono); color: var(--muted); padding: 40px 0; text-align: center; }
+    .node-actions { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+    .node-actions > div { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+    .node-actions button { padding: 3px 4px; font-size: 0.72rem; }
+    .kv { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header class="masthead">
+    <div>
+      <p class="eyebrow">nexus_cluster · Python, running in the browser via Pyodide</p>
+      <h1>Raft you can break</h1>
+      <p class="lede">Five nodes running <span class="mono">core/raft.py</span>, the same file the TCP cluster runs, on a simulated
+        network. Crash the leader, cut nodes off, drop messages, and write keys while it happens. Every committed write
+        survives; writes a cut-off leader accepted do not.</p>
+    </div>
+    <nav class="links">
+      <a href="https://github.com/apollo-2006/nexus_cluster">source</a>
+      <a href="https://abirdeol.tech/research/election-timeouts">post-mortem</a>
+    </nav>
+  </header>
+
+  <div class="grid" style="grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr)">
+    <section class="panel">
+      <div id="loading" class="loading">loading Python (Pyodide, about 10 MB the first time)…</div>
+      <svg id="ring" viewBox="0 0 520 440" role="img" aria-label="Cluster of five Raft nodes" hidden></svg>
+      <div class="row small muted mono" style="justify-content:space-between">
+        <span id="clock"></span>
+        <span>
+          <span style="color:var(--accent)">●</span> vote request &nbsp;
+          <span style="color:var(--accent-warm)">●</span> append &nbsp;
+          <span style="color:#4b5b6e">●</span> heartbeat &nbsp;
+          <span style="color:var(--err)">●</span> lost
+        </span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Nodes</h2>
+      <div class="node-actions" id="actions"></div>
+      <h2 style="margin-top:16px">Client</h2>
+      <div class="row" style="margin-bottom:10px">
+        <input id="key" type="text" value="color" style="width:90px" aria-label="key">
+        <input id="value" type="text" value="blue" style="width:90px" aria-label="value">
+        <button id="write" disabled>write to leader</button>
+      </div>
+      <div class="ctl" style="display:grid;grid-template-columns:auto 1fr auto;gap:8px 10px;align-items:center;font-size:.85rem">
+        <label for="speed">speed</label><input id="speed" type="range" min="0.1" max="3" step="0.1" value="1"><output id="speedV" class="mono">1×</output>
+        <label for="drop">message loss</label><input id="drop" type="range" min="0" max="0.6" step="0.05" value="0"><output id="dropV" class="mono">0%</output>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="pause" class="ghost">pause</button>
+        <button id="reset" class="ghost">reset</button>
+      </div>
+      <h2 style="margin-top:16px">Events</h2>
+      <div class="events" id="events"></div>
+    </section>
+
+    <section class="panel wide">
+      <h2>Logs <span class="muted">(colour is the term; dashed entries are not yet committed on that node)</span></h2>
+      <div id="logs"></div>
+    </section>
+  </div>
+
+  <p class="note" style="margin-top:18px">Timings match the TCP cluster: elections after 1.5 to 3 s of silence, heartbeats every 0.5 s.
+    Messages take 120 to 350 ms here so you can watch them move. Nothing about Raft on this page is JavaScript: the page asks
+    <span class="mono">web/sim.py</span> to advance the clock and draws the snapshot it returns.</p>
+
+  <footer>nexus_cluster by <a href="https://abirdeol.tech">Abir Deol</a></footer>
+</div>
+<script src="https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

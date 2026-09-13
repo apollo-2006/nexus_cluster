@@ -1,83 +1,145 @@
 # nexus_cluster
 
-An implementation of the Raft consensus algorithm in Python, written to understand how a
-cluster of machines agrees on a single ordering of events when any of them can fail.
+[![demo](https://github.com/apollo-2006/nexus_cluster/actions/workflows/pages.yml/badge.svg)](https://github.com/apollo-2006/nexus_cluster/actions/workflows/pages.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> **Status: partial.** Election timing and the candidate state machine run. The RPC
-> encoding, the TCP transport and the replicated state machine are each implemented and
-> individually correct, but `RaftNode` does not call them yet — `request_vote_rpc` is
-> still a stub that grants every vote. A node will therefore elect itself and stay
-> leader; it is not yet a working cluster. See [Wiring it up](#wiring-it-up).
+The Raft consensus algorithm in Python: leader election, log replication and a replicated
+key-value store, running as a cluster of processes over TCP. Written to understand how
+machines that can crash, stall and lose messages still agree on one ordering of events.
+
+**[Break it in your browser →](https://apollo-2006.github.io/nexus_cluster/)** Five nodes
+running `core/raft.py` under Pyodide on a simulated network. Crash the leader, partition
+nodes, turn up message loss, and write keys while it happens; the logs, terms, election
+timers and every message in flight are drawn live.
 
 ## What Raft has to solve
 
-A cluster needs one leader and needs every node to agree on which one it is, without a
-node ever being able to tell the difference between a peer that has crashed and a peer
-that is merely slow. Raft's answer is terms and timeouts: time is divided into numbered
-terms, each with at most one leader, and a node that hears nothing for long enough
-assumes the leader is gone and stands for election itself.
+A cluster needs one leader, and every node has to agree on which one it is, without any
+node being able to tell a crashed peer from a slow one. Raft's answer is terms and
+timeouts: time is divided into numbered terms with at most one leader each, and a node
+that hears nothing for long enough assumes the leader is gone and stands for election.
+Once there is a leader, it alone appends to the log, and an entry is committed once a
+majority has stored it.
 
-## What is implemented
+## Design
 
-* **Randomized election timeouts** (`core/node.py`). Each node waits a random 1.5–3.0s
-  for a heartbeat before standing for election, and draws a *fresh* timeout each time.
-  A fixed timeout means two nodes that split a vote wake in the same order every term
-  and split it again indefinitely.
-* **Candidate state transitions.** A node moves follower → candidate → leader, or steps
-  back down to follower when it fails to win, so the next timeout starts a clean election
-  rather than continuing a lost one.
-* **Majority arithmetic.** A candidate needs `⌊N/2⌋ + 1` votes over the full cluster
-  size, counting its own vote for itself.
-* **RPC payloads** (`core/raft_rpc.py`). `RequestVote` and `AppendEntries` built to the
-  field layout in the paper, JSON encoded.
-* **TCP transport** (`network/tcp_transport.py`). An asyncio server and client for
-  inter-node RPCs. Every call is bounded by a timeout, because a partitioned peer
-  neither accepts nor refuses — it simply never answers, and an unbounded await there
-  stalls the election timer that is supposed to detect it.
-* **Replicated state machine** (`core/state_machine.py`). An append-only log over a
-  key-value store, with 1-based log indices as in the paper, applying entries in order
-  once they commit.
+`core/raft.py` is the whole algorithm, and it does no I/O. A `RaftNode` never reads the
+clock, sleeps or opens a socket: time comes in through `tick(now)`, messages come in
+through `handle_request` and `handle_response`, and messages to send come back out. That
+one decision is what lets the same file run in three places:
 
-## Run
+* `core/node.py` drives it with asyncio time and the TCP transport, as a real process.
+* `tests/test_raft.py` drives it with a virtual clock and a lossy in-memory network.
+* `web/sim.py` drives it inside a browser for the demo.
 
-Requires Python 3.11 or newer (`asyncio.timeout`).
+## How it works
+
+* **Elections.** A follower that hears no valid leader within a randomized 1.5 to 3 second
+  timeout becomes a candidate: it increments the term, votes for itself and asks every
+  peer for a vote. A fresh timeout is drawn for every election. A fixed one makes two
+  nodes that split a vote wake in the same order next term and split it again.
+* **Voting.** A node grants at most one vote per term, and only to a candidate whose log
+  is at least as up to date as its own (a later last term, or the same term and at least
+  as long). That rule is why an elected leader always already holds every committed entry.
+* **Terms.** Any message carrying a higher term makes the receiver adopt it and step down
+  to follower. A stale leader learns it has been replaced the moment it hears from the
+  new term.
+* **Replication.** The leader sends `AppendEntries` with the entries from each follower's
+  `next_index` on, plus the index and term of the entry just before them. A follower whose
+  log does not contain that entry rejects the request with a hint of where to back up to,
+  and the leader retries immediately rather than waiting a heartbeat. Accepted entries are
+  appended, truncating only at the first entry that actually conflicts, so a delayed,
+  shorter request cannot erase entries a newer one already added.
+* **Commitment.** The leader commits the highest index stored on a majority, but only by
+  counting replicas of an entry from its own term (Figure 8 of the paper). An older entry
+  can sit on a majority and still be overwritten by a future leader. Each new leader
+  appends a no-op in its term so that inherited entries commit without waiting for a
+  client write.
+* **Crash and restart.** `restart()` keeps the persistent state (term, vote, log) and
+  drops everything volatile. The node relearns the commit index from the leader and
+  rebuilds its key-value store by re-applying the log.
+* **Transport.** Messages are length-prefixed JSON over TCP, and every RPC is bounded by a
+  timeout: a partitioned peer neither accepts nor refuses, and an unbounded wait on it
+  would stall the timer meant to detect it.
+
+## Run a cluster
+
+Requires Python 3.11 or newer. No dependencies.
 
 ```bash
 git clone https://github.com/apollo-2006/nexus_cluster.git
 cd nexus_cluster
 
-python cluster_cli.py 1        # node id, 1 through 5
+# five terminals, or background them
+python cluster_cli.py node 1
+python cluster_cli.py node 2
+python cluster_cli.py node 3
+python cluster_cli.py node 4
+python cluster_cli.py node 5
+
+python cluster_cli.py set color blue   # goes to whichever node is leader
+python cluster_cli.py get color
+python cluster_cli.py status           # each node's term, role, leader, log and store
 ```
 
-Each node is its own process. The topology is hardcoded as nodes 1–5 at the top of
-`cluster_cli.py`.
+Kill the leader's process and run `status` again: a new leader is elected within a few
+seconds with every committed key intact, and writes keep working as long as three of the
+five nodes are up.
 
-## Wiring it up
+## Tests
 
-What remains, roughly in order:
+```bash
+python -m unittest discover -s tests -t .
+```
 
-1. Give `RaftNode` a `TCPTransport` and a per-node port, and serve incoming RPCs.
-2. Replace the `request_vote_rpc` stub with a real `RaftRPC.request_vote` over that
-   transport, fanned out concurrently with `asyncio.gather` rather than awaited serially.
-3. Implement the receiver side: grant a vote only if the candidate's term is at least
-   ours, we have not already voted this term, and the candidate's log is at least as
-   up to date as ours.
-4. Reset `last_heartbeat` on a valid `AppendEntries`, which is what actually stops a
-   follower from timing out under a live leader.
-5. Step down to follower whenever any RPC carries a term higher than ours.
-6. Frame messages properly. Both sides currently `read(4096)` once, which assumes one
-   RPC arrives in one TCP segment. It does not in general; a length prefix is needed.
+The tests run five nodes on a virtual clock with an in-memory network that delays, drops
+and reorders messages, and can crash or partition nodes. After every simulated 5 ms they
+assert Raft's safety properties: at most one leader per term, log matching, leader
+completeness (every leader holds every entry committed before its term), and state
+machine safety (no index applied as two different commands). Scenarios cover election,
+leader failover, a minority partition that must not commit, a healed partition whose
+stale leader's entries are overwritten, a restarted node catching up, and 40 seeds of
+random loss, crashes and partitions that must end with every store identical.
+
+To check the tests can fail, each safety rule was deleted from `raft.py` in turn: voting
+twice per term, skipping the up-to-date log check, accepting stale-term `AppendEntries`,
+skipping the previous-entry consistency check, dropping the new-leader no-op, using a
+fixed election timeout, committing old-term entries by count, and truncating logs
+unconditionally. The random simulation caught six of the eight. The last two need
+message orderings it almost never produces, so each has a direct test on hand-built
+state, and all eight are now caught.
 
 ## Layout
 
 ```
-cluster_cli.py            entry point, topology, argument validation
-core/node.py              election timing, terms, state transitions
-core/raft_rpc.py          RequestVote / AppendEntries payloads
-core/state_machine.py     replicated log and key-value store
-network/tcp_transport.py  asyncio TCP server and bounded RPC client
+core/raft.py              the algorithm: elections, replication, commitment
+core/raft_rpc.py          RequestVote / AppendEntries payloads and responses
+core/state_machine.py     the key-value store the log drives
+core/node.py              RaftNode as an asyncio TCP server, plus client commands
+network/tcp_transport.py  length-prefixed JSON RPC with bounded timeouts
+cluster_cli.py            start a node, or set/get/status against the cluster
+tests/test_raft.py        deterministic simulation and safety checks
+web/                      the Pyodide demo
 ```
+
+## Known limits
+
+* **Persistent state is in memory.** Raft requires term, vote and log on disk before a node
+  answers an RPC. The simulation's restart keeps them in memory, which models a restart
+  correctly; a real process that is killed starts empty.
+* **No snapshots or log compaction.** The log grows forever, and a new node catches up by
+  replaying all of it.
+* **Fixed membership.** Five nodes on hardcoded ports; no joint consensus for adding or
+  removing nodes.
+* **Reads go through the leader without a lease or read index**, so a leader that has just
+  been partitioned away can serve a stale read until it hears the new term.
+* **One connection per RPC.** Simple and bounded, but a connection pool would cut
+  heartbeat overhead considerably.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## Author
 
-**Abir Deol**
+**Abir Deol** · [abirdeol.tech](https://abirdeol.tech)

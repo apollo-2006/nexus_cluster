@@ -1,84 +1,95 @@
+"""
+A Raft node as a process: the RaftNode state machine from core/raft.py, driven by
+asyncio time and connected to its peers over TCP.
+
+All of the algorithm is in RaftNode. This file only turns its outgoing requests
+into TCP calls, feeds responses back in, answers incoming RPCs, and serves client
+commands.
+"""
+
 import asyncio
-import random
-import time
+from typing import Any, Dict, Tuple
+
+from core.raft import LEADER, RaftNode, Timing
+from network.tcp_transport import TCPTransport
+
+TICK = 0.05  # seconds between timer checks; far below every Raft timeout
 
 
-class RaftNode:
-    # initialize the distributed node with a randomized election timeout
-    def __init__(self, node_id: int, peers: list[int]):
+class RaftServer:
+    def __init__(self, node_id: int, addresses: Dict[int, Tuple[str, int]], timing: Timing = Timing()):
         self.node_id = node_id
-        self.peers = peers
-        self.state = "follower"
-        self.current_term = 0
-        self.voted_for = None
+        self.addresses = addresses
+        peers = [n for n in addresses if n != node_id]
+        self.raft = RaftNode(node_id, peers, timing, on_apply=self._on_apply)
+        host, port = addresses[node_id]
+        self.transport = TCPTransport(host, port)
+        self._last_report = None
 
-        # random timeout prevents split votes during elections
-        self.election_timeout = self._new_election_timeout()
-        self.last_heartbeat = time.time()
+    def _now(self) -> float:
+        return asyncio.get_running_loop().time()
 
-    # Raft draws a fresh timeout for every election, not once at startup. A single
-    # fixed value means two nodes that split a vote will keep splitting it, since
-    # they wake up in the same order every term.
-    @staticmethod
-    def _new_election_timeout() -> float:
-        return random.uniform(1.5, 3.0)
+    def _on_apply(self, index: int, command: Dict[str, Any]) -> None:
+        print(f"[node {self.node_id}] applied #{index}: {command}")
 
-    # monitor the network for leader activity
-    async def listen_for_heartbeats(self):
+    def _report(self) -> None:
+        r = self.raft
+        view = (r.state, r.current_term, r.leader_id)
+        if view != self._last_report:
+            self._last_report = view
+            leader = f", leader {r.leader_id}" if r.leader_id is not None else ""
+            print(f"[node {self.node_id}] term {r.current_term}: {r.state}{leader}")
+
+    async def run(self) -> None:
+        await self.transport.start_listening(self._handle)
+        host, port = self.addresses[self.node_id]
+        print(f"[node {self.node_id}] listening on {host}:{port}")
+        self.raft.start(self._now())
         while True:
-            await asyncio.sleep(0.1)
+            for request in self.raft.tick(self._now()):
+                asyncio.create_task(self._send(request))
+            self._report()
+            await asyncio.sleep(TICK)
 
-            if self.state == "leader":
-                await self.broadcast_heartbeats()
-                continue
+    async def _send(self, request: Dict[str, Any]) -> None:
+        to = request.pop("to")
+        host, port = self.addresses[to]
+        response = await self.transport.send_rpc(host, port, request)
+        if response is None:
+            return  # lost: Raft retries on the next election or heartbeat
+        for follow_up in self.raft.handle_response(response, self._now()):
+            asyncio.create_task(self._send(follow_up))
 
-            elapsed = time.time() - self.last_heartbeat
-            if elapsed > self.election_timeout:
-                print(f"[node {self.node_id}] leader timeout. initiating election.")
-                await self.start_election()
+    async def _handle(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        kind = request.get("rpc_type")
+        if kind in ("RequestVote", "AppendEntries"):
+            return self.raft.handle_request(request, self._now())
+        if kind == "ClientCommand":
+            return await self._client_command(request)
+        if kind == "Status":
+            r = self.raft
+            return {"node": self.node_id, "state": r.state, "term": r.current_term, "leader": r.leader_id,
+                    "log_length": len(r.log), "commit_index": r.commit_index, "store": r.kv.kv_store}
+        return {"error": f"unknown rpc_type {kind!r}"}
 
-    # transition to candidate and request votes from peers
-    async def start_election(self):
-        self.state = "candidate"
-        self.current_term += 1
-        self.voted_for = self.node_id
-        votes_received = 1
+    async def _client_command(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        command = request["command"]
+        if command.get("op") == "GET":
+            if self.raft.state != LEADER:
+                return {"ok": False, "leader": self.raft.leader_id}
+            return {"ok": True, "value": self.raft.kv.get(command["key"])}
 
-        # Reset the timer and re-randomize before soliciting votes. Without this a
-        # candidate that fails to win re-enters start_election on the very next tick
-        # of the 0.1s loop, so the term counter climbs without bound.
-        self.last_heartbeat = time.time()
-        self.election_timeout = self._new_election_timeout()
-
-        print(f"[node {self.node_id}] term {self.current_term}: requesting votes...")
-
-        # in a real system, these are concurrent rpc network calls
-        for peer in self.peers:
-            vote_granted = await self.request_vote_rpc(peer)
-            if vote_granted:
-                votes_received += 1
-
-        # calculate majority consensus
-        majority = (len(self.peers) + 1) // 2 + 1
-        if votes_received >= majority:
-            print(f"[node {self.node_id}] achieved consensus! becoming leader.")
-            self.state = "leader"
-            await self.broadcast_heartbeats()
-        else:
-            # Step back down rather than staying a candidate, so the next timeout
-            # starts a clean election instead of continuing this one.
-            print(f"[node {self.node_id}] term {self.current_term}: election lost, "
-                  f"{votes_received}/{majority} votes. reverting to follower.")
-            self.state = "follower"
-            self.voted_for = None
-
-    # mock rpc call to a peer node
-    async def request_vote_rpc(self, target_node: int) -> bool:
-        await asyncio.sleep(0.05)  # simulate network latency
-        return True  # assume peer grants vote for prototype
-
-    # leader strictly maintains authority over the cluster
-    async def broadcast_heartbeats(self):
-        print(f"[node {self.node_id}] broadcasting authority pulses...")
-        self.last_heartbeat = time.time()
-        await asyncio.sleep(1.0)  # heartbeat interval
+        index = self.raft.propose(command)
+        if index is None:
+            return {"ok": False, "leader": self.raft.leader_id}
+        # Answer once the entry is applied, which means a majority stored it.
+        term = self.raft.current_term
+        deadline = self._now() + 3.0
+        while self._now() < deadline:
+            if self.raft.last_applied >= index:
+                committed = self.raft.term_at(index) == term
+                return {"ok": committed, "index": index, "leader": self.raft.leader_id}
+            if self.raft.current_term != term:
+                break  # lost leadership; the entry may be overwritten
+            await asyncio.sleep(TICK)
+        return {"ok": False, "leader": self.raft.leader_id, "error": "not committed in time"}

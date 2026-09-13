@@ -1,47 +1,98 @@
-import sys
+"""
+Run a node, or talk to a running cluster.
+
+    python cluster_cli.py node 1          # start node 1 (1 through 5), one process each
+    python cluster_cli.py set color blue  # write through whichever node is leader
+    python cluster_cli.py get color
+    python cluster_cli.py status          # every node's view of the cluster
+
+`python cluster_cli.py 1` still starts node 1.
+"""
+
 import asyncio
-from core.node import RaftNode
+import sys
+
+from core.node import RaftServer
+from network.tcp_transport import TCPTransport
 
 # The cluster topology, hardcoded for the prototype.
-CLUSTER_NODES = [1, 2, 3, 4, 5]
+CLUSTER = {n: ("127.0.0.1", 9000 + n) for n in range(1, 6)}
 
 
-# boot the asynchronous cluster node
-async def boot_node(node_id: int):
-    print(f"\n--- nexus cluster booting: node {node_id} ---")
+def usage() -> None:
+    print(__doc__.strip())
+    sys.exit(1)
 
-    # define the cluster topology (hardcoded for prototype)
-    cluster_peers = [peer for peer in CLUSTER_NODES if peer != node_id]
 
-    node = RaftNode(node_id, cluster_peers)
+async def call(node: int, payload: dict):
+    host, port = CLUSTER[node]
+    return await TCPTransport(host, 0).send_rpc(host, port, payload, timeout=4.0)
 
-    # run the raft daemon indefinitely
-    await asyncio.gather(
-        node.listen_for_heartbeats()
-    )
+
+async def client_command(command: dict) -> None:
+    # Ask any node; follow the leader hint it returns.
+    tried = set()
+    node = 1
+    while node not in tried:
+        tried.add(node)
+        reply = await call(node, {"rpc_type": "ClientCommand", "command": command})
+        if reply is None:
+            node = next((n for n in CLUSTER if n not in tried), node)
+            continue
+        if reply.get("ok"):
+            print(reply.get("value") if command["op"] == "GET" else f"committed at index {reply['index']} by node {node}")
+            return
+        if reply.get("leader"):
+            node = reply["leader"]
+            continue
+        node = next((n for n in CLUSTER if n not in tried), node)
+    print("no leader reachable; is a majority of nodes running?")
+    sys.exit(1)
+
+
+async def status() -> None:
+    for node in CLUSTER:
+        reply = await call(node, {"rpc_type": "Status"})
+        if reply is None:
+            print(f"node {node}: down")
+        else:
+            print(f"node {node}: term {reply['term']} {reply['state']:<9} leader {reply['leader']}  "
+                  f"log {reply['log_length']}  committed {reply['commit_index']}  {reply['store']}")
+
+
+def main(argv: list[str]) -> None:
+    if not argv:
+        usage()
+    if argv[0].isdigit():
+        argv = ["node", argv[0]]
+
+    cmd = argv[0]
+    if cmd == "node" and len(argv) == 2:
+        # Validate before booting. A non-integer or an id outside the topology used
+        # to fail deep inside startup with nothing to say what the caller got wrong.
+        try:
+            node_id = int(argv[1])
+        except ValueError:
+            print(f"error: node id must be an integer, got {argv[1]!r}")
+            sys.exit(1)
+        if node_id not in CLUSTER:
+            print(f"error: node id {node_id} is not in the cluster topology {sorted(CLUSTER)}")
+            sys.exit(1)
+        try:
+            asyncio.run(RaftServer(node_id, CLUSTER).run())
+        except KeyboardInterrupt:
+            print(f"\n--- node {node_id} shutting down ---")
+    elif cmd == "set" and len(argv) == 3:
+        asyncio.run(client_command({"op": "SET", "key": argv[1], "value": argv[2]}))
+    elif cmd == "del" and len(argv) == 2:
+        asyncio.run(client_command({"op": "DEL", "key": argv[1]}))
+    elif cmd == "get" and len(argv) == 2:
+        asyncio.run(client_command({"op": "GET", "key": argv[1]}))
+    elif cmd == "status" and len(argv) == 1:
+        asyncio.run(status())
+    else:
+        usage()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(f"error: node id required. usage: python cluster_cli.py "
-              f"<{CLUSTER_NODES[0]}-{CLUSTER_NODES[-1]}>")
-        sys.exit(1)
-
-    # Validate before booting. Previously a non-integer raised a bare ValueError
-    # traceback, and an in-range-looking id outside the topology crashed inside
-    # list.remove with nothing to indicate what the caller got wrong.
-    try:
-        target_id = int(sys.argv[1])
-    except ValueError:
-        print(f"error: node id must be an integer, got {sys.argv[1]!r}")
-        sys.exit(1)
-
-    if target_id not in CLUSTER_NODES:
-        print(f"error: node id {target_id} is not in the cluster topology "
-              f"{CLUSTER_NODES}")
-        sys.exit(1)
-
-    try:
-        asyncio.run(boot_node(target_id))
-    except KeyboardInterrupt:
-        print(f"\n--- node {target_id} shutting down ---")
+    main(sys.argv[1:])

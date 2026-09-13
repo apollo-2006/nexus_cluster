@@ -1,0 +1,280 @@
+"""
+The Raft consensus algorithm, as a state machine with no I/O.
+
+A RaftNode never sleeps, never opens a socket and never reads the clock. Time is
+passed in (`tick(now)`), messages are passed in (`handle_request`,
+`handle_response`), and messages to send are returned. That is what lets the same
+code run behind the asyncio TCP transport in node.py, inside a deterministic
+simulation in the tests, and in a browser under Pyodide.
+
+Everything here follows Figure 2 of the Raft paper (Ongaro and Ousterhout, 2014).
+Log indices are 1-based; index 0 is the empty log, with term 0.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from core.raft_rpc import RaftRPC
+from core.state_machine import StateMachine
+
+FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
+
+Message = dict[str, Any]
+
+
+@dataclass
+class Timing:
+    election_min: float = 1.5   # seconds without a leader before standing for election
+    election_max: float = 3.0
+    heartbeat: float = 0.5      # leader's AppendEntries interval; well under election_min
+
+
+@dataclass
+class LogEntry:
+    term: int
+    command: dict[str, Any]
+
+
+@dataclass
+class RaftNode:
+    node_id: int
+    peers: list[int]
+    timing: Timing = field(default_factory=Timing)
+    rng: random.Random = field(default_factory=random.Random)
+    on_apply: Callable[[int, dict[str, Any]], None] | None = None
+
+    # Persistent state. A real deployment writes these to disk before answering any
+    # RPC; restart() below keeps them and discards everything else.
+    current_term: int = 0
+    voted_for: int | None = None
+    log: list[LogEntry] = field(default_factory=list)
+
+    # Volatile state.
+    state: str = FOLLOWER
+    leader_id: int | None = None
+    commit_index: int = 0
+    last_applied: int = 0
+    votes: set[int] = field(default_factory=set)
+    next_index: dict[int, int] = field(default_factory=dict)
+    match_index: dict[int, int] = field(default_factory=dict)
+    election_deadline: float = 0.0
+    next_heartbeat: float = 0.0
+    kv: StateMachine = field(default_factory=StateMachine)
+
+    # ------------------------------------------------------------------ helpers
+
+    @property
+    def cluster_size(self) -> int:
+        return len(self.peers) + 1
+
+    @property
+    def majority(self) -> int:
+        return self.cluster_size // 2 + 1
+
+    def last_log_index(self) -> int:
+        return len(self.log)
+
+    def term_at(self, index: int) -> int:
+        return self.log[index - 1].term if index > 0 else 0
+
+    def reset_election_timer(self, now: float) -> None:
+        # A fresh random timeout every time. A fixed one means two nodes that split
+        # a vote wake in the same order next term and split it again.
+        self.election_deadline = now + self.rng.uniform(self.timing.election_min, self.timing.election_max)
+
+    def start(self, now: float) -> None:
+        self.reset_election_timer(now)
+
+    def restart(self, now: float) -> None:
+        """Crash and come back: keep term, vote and log; lose everything volatile."""
+        self.state = FOLLOWER
+        self.leader_id = None
+        self.commit_index = 0
+        self.last_applied = 0
+        self.votes = set()
+        self.next_index, self.match_index = {}, {}
+        self.kv = StateMachine()  # rebuilt by re-applying the log as commits are learned
+        self.reset_election_timer(now)
+
+    def _become_follower(self, term: int, now: float | None = None) -> None:
+        if term > self.current_term:
+            self.current_term = term
+            self.voted_for = None
+        if self.state != FOLLOWER:
+            self.state = FOLLOWER
+            self.votes = set()
+        if now is not None:
+            self.reset_election_timer(now)
+
+    # --------------------------------------------------------------------- time
+
+    def tick(self, now: float) -> list[Message]:
+        """Advance to `now`. Returns requests to send, each with a 'to' field."""
+        if self.state == LEADER:
+            if now >= self.next_heartbeat:
+                self.next_heartbeat = now + self.timing.heartbeat
+                return [self._append_entries_for(peer) for peer in self.peers]
+            return []
+
+        if now >= self.election_deadline:
+            return self._start_election(now)
+        return []
+
+    def _start_election(self, now: float) -> list[Message]:
+        self.state = CANDIDATE
+        self.current_term += 1
+        self.voted_for = self.node_id
+        self.votes = {self.node_id}
+        self.leader_id = None
+        self.reset_election_timer(now)
+        if len(self.votes) >= self.majority:  # a one-node cluster
+            self._become_leader(now)
+            return []
+        request = RaftRPC.request_vote(self.current_term, self.node_id,
+                                       self.last_log_index(), self.term_at(self.last_log_index()))
+        return [{**request, "to": peer} for peer in self.peers]
+
+    def _become_leader(self, now: float) -> None:
+        self.state = LEADER
+        self.leader_id = self.node_id
+        self.votes = set()
+        self.next_index = {p: self.last_log_index() + 1 for p in self.peers}
+        self.match_index = {p: 0 for p in self.peers}
+        # A no-op entry in the new term (section 8 of the paper). A leader may only
+        # commit by counting replicas of an entry from its own term, so without one
+        # the entries it inherited stay uncommitted until some client writes.
+        self.log.append(LogEntry(self.current_term, {"op": "NOOP"}))
+        self.next_heartbeat = now  # assert leadership on the very next tick
+
+    def _append_entries_for(self, peer: int) -> Message:
+        prev = self.next_index[peer] - 1
+        entries = [{"term": e.term, "command": e.command} for e in self.log[prev:]]
+        request = RaftRPC.append_entries(self.current_term, self.node_id, prev, self.term_at(prev),
+                                         entries, self.commit_index)
+        return {**request, "to": peer}
+
+    # ----------------------------------------------------------------- requests
+
+    def handle_request(self, msg: Message, now: float) -> Message:
+        """Answer a RequestVote or AppendEntries. Returns the response."""
+        if msg["term"] > self.current_term:
+            # A leader or candidate stepping down restarts its timer; its old deadline
+            # has usually passed and would start a pointless election on the next
+            # tick. A follower only restarts it for a granted vote or a valid leader.
+            self._become_follower(msg["term"], now if self.state != FOLLOWER else None)
+
+        if msg["rpc_type"] == "RequestVote":
+            return self._handle_request_vote(msg, now)
+        if msg["rpc_type"] == "AppendEntries":
+            return self._handle_append_entries(msg, now)
+        raise ValueError(f"unknown request {msg['rpc_type']!r}")
+
+    def _handle_request_vote(self, msg: Message, now: float) -> Message:
+        granted = False
+        if msg["term"] == self.current_term and self.voted_for in (None, msg["candidate_id"]):
+            # Only vote for a candidate whose log is at least as up to date as ours:
+            # a later last term wins, and on a tie the longer log does. This is what
+            # guarantees an elected leader already holds every committed entry.
+            my_last = self.last_log_index()
+            up_to_date = (msg["last_log_term"], msg["last_log_index"]) >= (self.term_at(my_last), my_last)
+            if up_to_date:
+                granted = True
+                self.voted_for = msg["candidate_id"]
+                self.reset_election_timer(now)
+        return RaftRPC.request_vote_response(self.current_term, granted, self.node_id)
+
+    def _handle_append_entries(self, msg: Message, now: float) -> Message:
+        if msg["term"] < self.current_term:
+            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id)
+
+        # A current leader exists. Candidates concede; everyone restarts the timer.
+        self._become_follower(msg["term"], now)
+        self.leader_id = msg["leader_id"]
+
+        prev = msg["prev_log_index"]
+        if prev > self.last_log_index() or self.term_at(prev) != msg["prev_log_term"]:
+            # Tell the leader where to back up to, so it does not have to walk back
+            # one entry per round trip.
+            hint = min(prev, self.last_log_index() + 1)
+            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id, hint)
+
+        # Append, truncating only at the first real conflict. Truncating
+        # unconditionally would let a delayed, shorter AppendEntries erase entries a
+        # newer one already added.
+        index = prev
+        for raw in msg["entries"]:
+            index += 1
+            if index <= self.last_log_index():
+                if self.term_at(index) == raw["term"]:
+                    continue
+                del self.log[index - 1:]
+            self.log.append(LogEntry(raw["term"], raw["command"]))
+
+        if msg["leader_commit"] > self.commit_index:
+            self.commit_index = min(msg["leader_commit"], index)
+            self._apply_committed()
+        return RaftRPC.append_entries_response(self.current_term, True, index, self.node_id)
+
+    # ---------------------------------------------------------------- responses
+
+    def handle_response(self, msg: Message, now: float) -> list[Message]:
+        """Take in a response. May return follow-up requests (a quicker retry)."""
+        if msg["term"] > self.current_term:
+            self._become_follower(msg["term"], now)
+            return []
+        if msg["term"] < self.current_term:
+            return []  # a reply to something from an earlier term
+
+        if msg["rpc_type"] == "RequestVoteResponse":
+            if self.state == CANDIDATE and msg["vote_granted"]:
+                self.votes.add(msg["from"])
+                if len(self.votes) >= self.majority:
+                    self._become_leader(now)
+            return []
+
+        if msg["rpc_type"] == "AppendEntriesResponse" and self.state == LEADER:
+            peer = msg["from"]
+            if msg["success"]:
+                self.match_index[peer] = max(self.match_index[peer], msg["match_index"])
+                self.next_index[peer] = self.match_index[peer] + 1
+                self._advance_commit()
+                return []
+            # Back up and retry now rather than waiting a heartbeat.
+            self.next_index[peer] = max(1, min(self.next_index[peer] - 1, msg.get("conflict_index") or 1))
+            return [self._append_entries_for(peer)]
+        return []
+
+    def _advance_commit(self) -> None:
+        # The highest index stored on a majority. Only entries from the current term
+        # are committed by counting replicas (Figure 8 in the paper): an older entry
+        # on a majority can still be overwritten by a future leader.
+        for n in range(self.last_log_index(), self.commit_index, -1):
+            if self.term_at(n) != self.current_term:
+                break
+            replicas = 1 + sum(1 for p in self.peers if self.match_index[p] >= n)
+            if replicas >= self.majority:
+                self.commit_index = n
+                self._apply_committed()
+                break
+
+    def _apply_committed(self) -> None:
+        while self.last_applied < self.commit_index:
+            self.last_applied += 1
+            command = self.log[self.last_applied - 1].command
+            self.kv.apply(command)
+            if self.on_apply:
+                self.on_apply(self.last_applied, command)
+
+    # ------------------------------------------------------------------- client
+
+    def propose(self, command: dict[str, Any]) -> int | None:
+        """Append a client command. Returns its log index, or None if not leader."""
+        if self.state != LEADER:
+            return None
+        self.log.append(LogEntry(self.current_term, command))
+        if self.cluster_size == 1:
+            self._advance_commit()
+        return self.last_log_index()

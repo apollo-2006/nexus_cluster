@@ -1,0 +1,283 @@
+"""
+Deterministic simulation tests for core/raft.py.
+
+A virtual clock and an in-memory network drive five RaftNodes. The network delays
+every message by a random amount, drops some, and can partition or crash nodes. After
+every step the checker asserts Raft's safety properties (Figure 3 of the paper):
+
+  * Election safety:      at most one leader per term.
+  * Log matching:         two logs with the same term at an index agree on everything up to it.
+  * Leader completeness:  a committed entry is in the log of every later leader.
+  * State machine safety: no two nodes apply different commands at the same index.
+
+Everything is a function of the seed. Run with `python -m unittest discover tests`.
+"""
+
+import heapq
+import random
+import unittest
+
+from core.raft import LEADER, RaftNode, Timing
+
+TIMING = Timing(election_min=0.15, election_max=0.30, heartbeat=0.05)
+
+
+class Simulation:
+    def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02)):
+        self.rng = random.Random(seed)
+        self.now = 0.0
+        self.drop, self.delay = drop, delay
+        self.ids = list(range(1, n + 1))
+        self.applied: dict[int, dict[int, dict]] = {i: {} for i in self.ids}
+        self.nodes = {
+            i: RaftNode(i, [p for p in self.ids if p != i], TIMING, random.Random(seed * 100 + i),
+                        on_apply=lambda idx, cmd, i=i: self._record_apply(i, idx, cmd))
+            for i in self.ids
+        }
+        self.down: set[int] = set()
+        self.partition: list[set[int]] | None = None
+        self.queue: list = []
+        self.seq = 0
+        self.leaders_by_term: dict[int, int] = {}
+        self.committed: dict[int, tuple] = {}  # index -> (term, command) once any node commits it
+        for node in self.nodes.values():
+            node.start(self.now)
+
+    def _record_apply(self, node: int, index: int, command: dict) -> None:
+        self.applied[node][index] = command
+
+    def connected(self, a: int, b: int) -> bool:
+        if a in self.down or b in self.down:
+            return False
+        if self.partition is None:
+            return True
+        return any(a in side and b in side for side in self.partition)
+
+    def send(self, frm: int, msg: dict, kind: str) -> None:
+        if self.rng.random() < self.drop:
+            return
+        self.seq += 1
+        at = self.now + self.rng.uniform(*self.delay)
+        heapq.heappush(self.queue, (at, self.seq, frm, msg, kind))
+
+    def run(self, seconds: float, step: float = 0.005) -> None:
+        end = self.now + seconds
+        while self.now < end:
+            self.now += step
+            while self.queue and self.queue[0][0] <= self.now:
+                _, _, frm, msg, kind = heapq.heappop(self.queue)
+                to = msg["to"] if kind == "request" else msg["reply_to"]
+                if not self.connected(frm, to):
+                    continue
+                node = self.nodes[to]
+                if kind == "request":
+                    body = {k: v for k, v in msg.items() if k != "to"}
+                    response = node.handle_request(body, self.now)
+                    self.send(to, {**response, "reply_to": frm}, "response")
+                else:
+                    for follow in node.handle_response(msg, self.now):
+                        self.send(to, follow, "request")
+            for i, node in self.nodes.items():
+                if i in self.down:
+                    continue
+                for req in node.tick(self.now):
+                    self.send(i, req, "request")
+            self.check()
+
+    def leader(self) -> RaftNode | None:
+        live = [n for i, n in self.nodes.items() if i not in self.down and n.state == LEADER]
+        return max(live, key=lambda n: n.current_term) if live else None
+
+    def crash(self, i: int) -> None:
+        self.down.add(i)
+
+    def recover(self, i: int) -> None:
+        self.down.discard(i)
+        self.nodes[i].restart(self.now)
+
+    def check(self) -> None:
+        nodes = list(self.nodes.values())
+        for n in nodes:
+            if n.state == LEADER:
+                prior = self.leaders_by_term.setdefault(n.current_term, n.node_id)
+                assert prior == n.node_id, f"two leaders in term {n.current_term}: {prior} and {n.node_id}"
+            for idx in range(1, n.commit_index + 1):
+                entry = (n.log[idx - 1].term, n.log[idx - 1].command)
+                prior = self.committed.setdefault(idx, entry)
+                assert prior == entry, f"index {idx} committed as {prior} and {entry}"
+        # Log matching.
+        for a in nodes:
+            for b in nodes:
+                if a.node_id >= b.node_id:
+                    continue
+                upto = min(len(a.log), len(b.log))
+                for idx in range(upto, 0, -1):
+                    if a.log[idx - 1].term == b.log[idx - 1].term:
+                        assert [(e.term, e.command) for e in a.log[:idx]] == [(e.term, e.command) for e in b.log[:idx]], \
+                            f"logs of {a.node_id} and {b.node_id} share term at {idx} but differ before it"
+                        break
+        # Leader completeness: a leader holds every entry committed so far.
+        for n in nodes:
+            if n.state == LEADER and n.node_id not in self.down:
+                for idx, (term, command) in self.committed.items():
+                    if term < n.current_term:
+                        assert idx <= len(n.log) and (n.log[idx - 1].term, n.log[idx - 1].command) == (term, command), \
+                            f"leader {n.node_id} of term {n.current_term} is missing committed index {idx}"
+        # State machine safety.
+        for idx in {k for applied in self.applied.values() for k in applied}:
+            values = {str(applied[idx]) for applied in self.applied.values() if idx in applied}
+            assert len(values) == 1, f"index {idx} applied as {values}"
+
+
+class TestElection(unittest.TestCase):
+    def test_one_leader_is_elected_and_followers_agree(self):
+        sim = Simulation(seed=1)
+        sim.run(2.0)
+        leader = sim.leader()
+        self.assertIsNotNone(leader)
+        for n in sim.nodes.values():
+            self.assertEqual(n.current_term, leader.current_term)
+            self.assertEqual(n.leader_id, leader.node_id)
+
+    def test_leader_crash_triggers_a_new_election(self):
+        sim = Simulation(seed=2)
+        sim.run(2.0)
+        old = sim.leader()
+        sim.crash(old.node_id)
+        sim.run(2.0)
+        new = sim.leader()
+        self.assertIsNotNone(new)
+        self.assertNotEqual(new.node_id, old.node_id)
+        self.assertGreater(new.current_term, old.current_term)
+
+    def test_a_minority_partition_cannot_elect(self):
+        sim = Simulation(seed=3)
+        sim.run(2.0)
+        leader = sim.leader()
+        minority = {leader.node_id, next(i for i in sim.ids if i != leader.node_id)}
+        sim.partition = [minority, set(sim.ids) - minority]
+        sim.run(3.0)
+        majority_leaders = [n for i, n in sim.nodes.items() if i not in minority and n.state == LEADER]
+        self.assertEqual(len(majority_leaders), 1)
+        # The old leader may still believe it leads, but it can commit nothing.
+        before = sim.nodes[leader.node_id].commit_index
+        sim.nodes[leader.node_id].propose({"op": "SET", "key": "stale", "value": "x"})
+        sim.run(1.0)
+        self.assertEqual(sim.nodes[leader.node_id].commit_index, before)
+
+
+class TestReplication(unittest.TestCase):
+    def propose_all(self, sim, commands):
+        for c in commands:
+            for _ in range(200):
+                leader = sim.leader()
+                if leader and leader.propose(c):
+                    break
+                sim.run(0.05)
+            sim.run(0.02)
+
+    def test_commands_commit_and_apply_everywhere(self):
+        sim = Simulation(seed=4)
+        sim.run(1.0)
+        cmds = [{"op": "SET", "key": f"k{i}", "value": str(i)} for i in range(20)]
+        self.propose_all(sim, cmds)
+        sim.run(1.0)
+        for n in sim.nodes.values():
+            self.assertEqual(n.kv.kv_store, {f"k{i}": str(i) for i in range(20)})
+
+    def test_healed_partition_overwrites_the_stale_leaders_uncommitted_entries(self):
+        sim = Simulation(seed=5)
+        sim.run(1.0)
+        self.propose_all(sim, [{"op": "SET", "key": "a", "value": "1"}])
+        sim.run(0.5)
+        old = sim.leader()
+        minority = {old.node_id}
+        sim.partition = [minority, set(sim.ids) - minority]
+        old.propose({"op": "SET", "key": "a", "value": "lost"})
+        sim.run(2.0)
+        self.propose_all(sim, [{"op": "SET", "key": "a", "value": "2"}])
+        sim.partition = None
+        sim.run(2.0)
+        for n in sim.nodes.values():
+            self.assertEqual(n.kv.kv_store.get("a"), "2", f"node {n.node_id}")
+            self.assertNotIn("lost", [e.command.get("value") for e in n.log])
+
+    def test_restarted_node_catches_up(self):
+        sim = Simulation(seed=6)
+        sim.run(1.0)
+        victim = next(i for i in sim.ids if sim.nodes[i].state != LEADER)
+        sim.crash(victim)
+        self.propose_all(sim, [{"op": "SET", "key": f"x{i}", "value": str(i)} for i in range(10)])
+        sim.recover(victim)
+        sim.run(2.0)
+        self.assertEqual(sim.nodes[victim].kv.kv_store, {f"x{i}": str(i) for i in range(10)})
+
+
+class TestRulesDirectly(unittest.TestCase):
+    """Rules the random simulation rarely reaches, checked on hand-built state.
+
+    Both were found by deleting the rule and watching the chaos test still pass.
+    """
+
+    def test_leader_does_not_commit_an_old_term_entry_by_counting_replicas(self):
+        # Figure 8: entry 1 from term 2 sits on a majority, but the leader is in term
+        # 4. Committing it by count is unsafe; a node with a term-3 entry at index 1
+        # could still win an election and overwrite it.
+        from core.raft import LogEntry
+        leader = RaftNode(1, [2, 3, 4, 5], TIMING)
+        leader.current_term = 4
+        leader.state = LEADER
+        leader.log = [LogEntry(2, {"op": "SET", "key": "a", "value": "old"}), LogEntry(4, {"op": "NOOP"})]
+        leader.next_index = {p: 3 for p in [2, 3, 4, 5]}
+        leader.match_index = {2: 1, 3: 1, 4: 0, 5: 0}
+        leader._advance_commit()
+        self.assertEqual(leader.commit_index, 0)
+        leader.match_index = {2: 2, 3: 2, 4: 0, 5: 0}  # the term-4 entry reaches a majority
+        leader._advance_commit()
+        self.assertEqual(leader.commit_index, 2)       # and commits the old entry with it
+
+    def test_a_delayed_shorter_append_entries_does_not_truncate_the_log(self):
+        follower = RaftNode(2, [1, 3], TIMING)
+        entries = [{"term": 1, "command": {"op": "SET", "key": str(i), "value": str(i)}} for i in range(3)]
+        newer = {"rpc_type": "AppendEntries", "term": 1, "leader_id": 1, "prev_log_index": 0,
+                 "prev_log_term": 0, "entries": entries, "leader_commit": 0}
+        older = {**newer, "entries": entries[:1]}
+        self.assertEqual(follower.handle_request(newer, 0.0)["match_index"], 3)
+        follower.handle_request(older, 0.0)  # arrives late
+        self.assertEqual(len(follower.log), 3)
+
+
+class TestChaos(unittest.TestCase):
+    def test_safety_holds_under_loss_partitions_and_crashes(self):
+        for seed in range(1, 41):
+            sim = Simulation(seed=seed, drop=0.1, delay=(0.001, 0.08))
+            rng = random.Random(seed)
+            for step in range(60):
+                event = rng.random()
+                if event < 0.15 and len(sim.down) < 2:
+                    sim.crash(rng.choice([i for i in sim.ids if i not in sim.down]))
+                elif event < 0.3 and sim.down:
+                    sim.recover(rng.choice(sorted(sim.down)))
+                elif event < 0.4:
+                    shuffled = sim.ids[:]
+                    rng.shuffle(shuffled)
+                    cut = rng.randint(1, 4)
+                    sim.partition = [set(shuffled[:cut]), set(shuffled[cut:])]
+                elif event < 0.5:
+                    sim.partition = None
+                leader = sim.leader()
+                if leader:
+                    leader.propose({"op": "SET", "key": f"s{seed}", "value": str(step)})
+                sim.run(0.1)  # check() runs every virtual 5 ms
+            sim.partition = None
+            for i in sorted(sim.down):
+                sim.recover(i)
+            sim.run(3.0)
+            leader = sim.leader()
+            self.assertIsNotNone(leader, f"seed {seed}: no leader after healing")
+            stores = {str(n.kv.kv_store) for n in sim.nodes.values()}
+            self.assertEqual(len(stores), 1, f"seed {seed}: stores differ after healing: {stores}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,46 +1,70 @@
 import asyncio
 import json
-from typing import Callable, Awaitable, Optional, Dict, Any
+import struct
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 # Every RPC is bounded so that a silently partitioned peer cannot stall an election.
 RPC_TIMEOUT = 0.5
+
+# Messages are framed as a 4-byte big-endian length followed by that many bytes of
+# JSON. The first version did a single read(4096) and assumed one RPC arrived in one
+# TCP segment, which holds on localhost for small messages and fails for an
+# AppendEntries carrying a long log.
+_HEADER = struct.Struct(">I")
+MAX_MESSAGE = 16 * 1024 * 1024
+
+
+async def write_message(writer: asyncio.StreamWriter, payload: Dict[str, Any]) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    writer.write(_HEADER.pack(len(body)) + body)
+    await writer.drain()
+
+
+async def read_message(reader: asyncio.StreamReader) -> Optional[Dict[str, Any]]:
+    try:
+        header = await reader.readexactly(_HEADER.size)
+    except asyncio.IncompleteReadError:
+        return None  # clean close before a message started
+    (length,) = _HEADER.unpack(header)
+    if length > MAX_MESSAGE:
+        raise ValueError(f"message of {length} bytes exceeds the {MAX_MESSAGE} byte limit")
+    body = await reader.readexactly(length)
+    return json.loads(body.decode("utf-8"))
 
 
 class TCPTransport:
     def __init__(self, host: str, port: int):
         self.host = host
         self.port = port
-        self.server = None
+        self.server: Optional[asyncio.base_events.Server] = None
 
     async def start_listening(self, rpc_handler: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]):
         """Boots the asynchronous TCP server to listen for incoming Raft RPCs."""
 
         async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             try:
-                # Read the incoming payload (max 4KB for prototype)
-                data = await reader.read(4096)
-                if not data:
+                request = await read_message(reader)
+                if request is None:
                     return
-
-                # Decode the JSON RPC
-                request = json.loads(data.decode('utf-8'))
-
-                # Pass to the Node's logical handler and await the response
-                response_dict = await rpc_handler(request)
-
-                # Encode and send the response back over the wire
-                writer.write(json.dumps(response_dict).encode('utf-8'))
-                await writer.drain()
-            except Exception as e:
-                print(f"[Transport Error] Failed handling client: {e}")
+                response = await rpc_handler(request)
+                await write_message(writer, response)
+            except (asyncio.IncompleteReadError, ConnectionError, ValueError, json.JSONDecodeError) as e:
+                print(f"[transport] dropped a malformed or truncated request: {e}")
             finally:
                 writer.close()
-                await writer.wait_closed()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
 
         self.server = await asyncio.start_server(handle_client, self.host, self.port)
-        print(f"[Transport] Node binding to {self.host}:{self.port}...")
 
-    async def send_rpc(self, target_host: str, target_port: int, payload: str,
+    async def close(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+
+    async def send_rpc(self, target_host: str, target_port: int, payload: Dict[str, Any],
                        timeout: float = RPC_TIMEOUT) -> Optional[Dict[str, Any]]:
         """
         Opens a TCP socket, transmits the RPC payload, and awaits the response.
@@ -53,28 +77,17 @@ class TCPTransport:
         writer = None
         try:
             async with asyncio.timeout(timeout):
-                # Attempt to connect to the peer
                 reader, writer = await asyncio.open_connection(target_host, target_port)
-
-                # Fire the payload
-                writer.write(payload.encode('utf-8'))
-                await writer.drain()
-
-                # Await the peer's response
-                data = await reader.read(4096)
-
-            if not data:
-                return None
-            return json.loads(data.decode('utf-8'))
-
+                await write_message(writer, payload)
+                return await read_message(reader)
         except (TimeoutError, asyncio.TimeoutError):
             # Peer is partitioned or too slow. Treated the same as a dead peer:
             # return None and let the Raft layer count it as a missing vote.
             return None
-        except (ConnectionRefusedError, OSError):
-            # The target node is down, or the host is unreachable.
+        except (ConnectionRefusedError, OSError, asyncio.IncompleteReadError):
+            # The target node is down, the host is unreachable, or it hung up mid-reply.
             return None
-        except json.JSONDecodeError:
+        except (ValueError, json.JSONDecodeError):
             # Peer sent something that is not a Raft RPC.
             return None
         finally:

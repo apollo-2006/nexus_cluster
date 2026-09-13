@@ -1,38 +1,60 @@
 import json
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 
 
 class RaftRPC:
-    """Constructs the standard RPC payloads defined by the Raft Consensus Algorithm."""
+    """Constructs the RPC payloads defined by the Raft consensus algorithm.
+
+    Builders return plain dicts, which is what RaftNode consumes. `encode` and
+    `parse` are the wire format used by the TCP transport.
+    """
 
     @staticmethod
-    def request_vote(term: int, candidate_id: int, last_log_index: int, last_log_term: int) -> str:
+    def request_vote(term: int, candidate_id: int, last_log_index: int, last_log_term: int) -> Dict[str, Any]:
         """Invoked by candidates to gather votes."""
-        payload = {
+        return {
             "rpc_type": "RequestVote",
             "term": term,
             "candidate_id": candidate_id,
             "last_log_index": last_log_index,
-            "last_log_term": last_log_term
+            "last_log_term": last_log_term,
         }
-        return json.dumps(payload)
+
+    @staticmethod
+    def request_vote_response(term: int, vote_granted: bool, voter_id: int) -> Dict[str, Any]:
+        return {"rpc_type": "RequestVoteResponse", "term": term, "vote_granted": vote_granted, "from": voter_id}
 
     @staticmethod
     def append_entries(term: int, leader_id: int, prev_log_index: int,
-                       prev_log_term: int, entries: List[Dict], leader_commit: int) -> str:
+                       prev_log_term: int, entries: List[Dict], leader_commit: int) -> Dict[str, Any]:
         """Invoked by leader to replicate log entries and provide heartbeats."""
-        payload = {
+        return {
             "rpc_type": "AppendEntries",
             "term": term,
             "leader_id": leader_id,
             "prev_log_index": prev_log_index,
             "prev_log_term": prev_log_term,
             "entries": entries,
-            "leader_commit": leader_commit
+            "leader_commit": leader_commit,
         }
-        return json.dumps(payload)
+
+    @staticmethod
+    def append_entries_response(term: int, success: bool, match_index: int, follower_id: int,
+                                conflict_index: Optional[int] = None) -> Dict[str, Any]:
+        return {
+            "rpc_type": "AppendEntriesResponse",
+            "term": term,
+            "success": success,
+            "match_index": match_index,
+            "from": follower_id,
+            "conflict_index": conflict_index,
+        }
+
+    @staticmethod
+    def encode(payload: Dict[str, Any]) -> bytes:
+        return json.dumps(payload).encode("utf-8")
 
     @staticmethod
     def parse(data: bytes) -> Dict[str, Any]:
         """Deserializes incoming byte streams back into Python dictionaries."""
-        return json.loads(data.decode('utf-8'))
+        return json.loads(data.decode("utf-8"))
