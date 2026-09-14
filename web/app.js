@@ -12,6 +12,7 @@ const pos = (id) => {
 let py, cluster, paused = false, speed = 1, last = performance.now(), snap = null;
 
 async function boot() {
+  if (typeof loadPyodide !== 'function') throw new Error('the Pyodide script did not load');
   py = await loadPyodide();
   for (const f of ['core/__init__.py', 'core/raft.py', 'core/raft_rpc.py', 'core/state_machine.py', 'sim.py']) {
     const text = await (await fetch('py/' + f)).text();
@@ -24,6 +25,17 @@ async function boot() {
   $('ring').hidden = false;
   $('write').disabled = false;
   buildActions();
+  // Pressing a node crashes it, or restarts it if it is down. The SVG is redrawn
+  // every frame, so a press and its release usually hit different elements and
+  // "click" lands on the <svg> itself; pointerdown still has the real target.
+  $('ring').addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const g = e.target.closest('[data-node]');
+    if (!g || !snap) return;
+    const id = Number(g.dataset.node);
+    snap.nodes[id - 1].down ? cluster.recover(id) : cluster.crash(id);
+    tick(0);
+  });
   loop();
 }
 
@@ -96,7 +108,7 @@ function draw() {
     const stroke = n.down ? '#3a4a5e' : leader ? '#d9b98a' : n.state === 'candidate' ? '#8fb8e8' : '#2a3a4c';
     const frac = n.down || leader ? 0 : Math.max(0, Math.min(1, n.timeout / n.timeoutSpan));
     const arc = 2 * Math.PI * (NODE_R + 7);
-    parts.push(`<g class="node">
+    parts.push(`<g class="node" data-node="${n.id}" role="button" aria-label="node ${n.id}, ${n.down ? 'crashed, click to restart' : n.state + ', click to crash'}">
       <circle cx="${x}" cy="${y}" r="${NODE_R + 7}" fill="none" stroke="rgba(143,184,232,.35)" stroke-width="3"
         stroke-dasharray="${arc * frac} ${arc}" transform="rotate(-90 ${x} ${y})"/>
       <circle class="body" cx="${x}" cy="${y}" r="${NODE_R}" fill="${fill}" stroke="${stroke}" ${n.cut ? 'stroke-dasharray="5 4"' : ''}/>
@@ -139,4 +151,8 @@ $('speed').oninput = (e) => { speed = Number(e.target.value); $('speedV').textCo
 $('drop').oninput = (e) => { cluster.drop = Number(e.target.value); $('dropV').textContent = Math.round(e.target.value * 100) + '%'; };
 $('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'resume' : 'pause'; last = performance.now(); };
 $('reset').onclick = () => { reset(); tick(0); };
-boot();
+boot().catch((err) => {
+  $('loading').textContent = `could not start Python in this browser: ${err.message || err}. ` +
+    'The Raft code and tests are in the repository.';
+  $('loading').style.color = 'var(--err)';
+});
