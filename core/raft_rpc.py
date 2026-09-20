@@ -25,9 +25,14 @@ class RaftRPC:
         return {"rpc_type": "RequestVoteResponse", "term": term, "vote_granted": vote_granted, "from": voter_id}
 
     @staticmethod
-    def append_entries(term: int, leader_id: int, prev_log_index: int,
-                       prev_log_term: int, entries: List[Dict], leader_commit: int) -> Dict[str, Any]:
-        """Invoked by leader to replicate log entries and provide heartbeats."""
+    def append_entries(term: int, leader_id: int, prev_log_index: int, prev_log_term: int,
+                       entries: List[Dict], leader_commit: int, read_round: int = 0) -> Dict[str, Any]:
+        """Invoked by leader to replicate log entries and provide heartbeats.
+
+        read_round is echoed back untouched. A leader counts the replies to one
+        round to learn that it was still the leader when it started it, which is
+        what a linearizable read waits for.
+        """
         return {
             "rpc_type": "AppendEntries",
             "term": term,
@@ -36,11 +41,12 @@ class RaftRPC:
             "prev_log_term": prev_log_term,
             "entries": entries,
             "leader_commit": leader_commit,
+            "read_round": read_round,
         }
 
     @staticmethod
     def append_entries_response(term: int, success: bool, match_index: int, follower_id: int,
-                                conflict_index: Optional[int] = None) -> Dict[str, Any]:
+                                conflict_index: Optional[int] = None, read_round: int = 0) -> Dict[str, Any]:
         return {
             "rpc_type": "AppendEntriesResponse",
             "term": term,
@@ -48,6 +54,7 @@ class RaftRPC:
             "match_index": match_index,
             "from": follower_id,
             "conflict_index": conflict_index,
+            "read_round": read_round,
         }
 
     @staticmethod

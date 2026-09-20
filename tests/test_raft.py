@@ -421,6 +421,84 @@ class TestSnapshots(unittest.TestCase):
                             f"seed {seed}: nothing was compacted")
 
 
+class TestLinearizableReads(unittest.TestCase):
+    def read(self, sim, node, seconds=1.0):
+        """Run a read barrier to completion. Returns True if it could be answered."""
+        read_id, requests = node.read_barrier(sim.now)
+        if read_id is None:
+            return False
+        for request in requests:
+            sim.send(node.node_id, request, "request")
+        end = sim.now + seconds
+        while sim.now < end:
+            sim.run(0.01)
+            if node.read_ready(read_id):
+                return True
+        node.cancel_read(read_id)
+        return False
+
+    def test_a_leader_with_a_majority_can_answer(self):
+        sim = Simulation(seed=31)
+        sim.run(2.0)
+        leader = sim.leader()
+        leader.propose({"op": "SET", "key": "colour", "value": "blue"})
+        sim.run(0.5)
+
+        self.assertTrue(self.read(sim, leader))
+        self.assertEqual(leader.kv.get("colour"), "blue")
+
+    def test_a_partitioned_leader_cannot_answer_a_read(self):
+        sim = Simulation(seed=32)
+        sim.run(2.0)
+        leader = sim.leader()
+        leader.propose({"op": "SET", "key": "colour", "value": "blue"})
+        sim.run(0.5)
+        self.assertTrue(self.read(sim, leader), "a healthy leader should answer")
+
+        # Cut it off from everyone. It does not know that yet, and its store still
+        # holds the value it last committed.
+        minority = {leader.node_id}
+        sim.partition = [minority, set(sim.ids) - minority]
+        self.assertFalse(self.read(sim, leader, seconds=2.0),
+                         "a leader with no majority answered a read anyway")
+        self.assertEqual(leader.kv.get("colour"), "blue", "the stale value is still sitting there")
+
+        # Meanwhile the majority elects somebody who can answer.
+        sim.run(3.0)
+        new_leader = next(n for i, n in sim.nodes.items() if i not in minority and n.state == LEADER)
+        self.assertTrue(self.read(sim, new_leader, seconds=2.0))
+
+    def test_a_follower_refuses_the_read_rather_than_answering_locally(self):
+        sim = Simulation(seed=33)
+        sim.run(2.0)
+        follower = next(n for n in sim.nodes.values() if n.state != LEADER)
+        self.assertIsNone(follower.read_barrier(sim.now)[0])
+
+    def test_a_new_leader_waits_for_its_own_term_to_commit(self):
+        sim = Simulation(seed=34)
+        sim.run(2.0)
+        leader = sim.leader()
+        # Straight after the election the no-op of this term is in the log but not
+        # yet committed, so there is nothing safe to read against.
+        fresh = RaftNode(9, [10, 11], TIMING, random.Random(9))
+        fresh.start(0.0)
+        fresh.current_term = 4
+        fresh._become_leader(0.0)
+        self.assertIsNone(fresh.read_barrier(0.0)[0])
+        # The real leader has committed its no-op by now.
+        self.assertIsNotNone(leader.read_barrier(sim.now)[0])
+
+    def test_a_read_sees_a_write_that_has_just_committed(self):
+        sim = Simulation(seed=35)
+        sim.run(2.0)
+        for i in range(5):
+            leader = sim.leader()
+            leader.propose({"op": "SET", "key": "counter", "value": str(i)})
+            sim.run(0.3)
+            self.assertTrue(self.read(sim, leader))
+            self.assertEqual(leader.kv.get("counter"), str(i))
+
+
 class TestFileStorage(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="nexus_cluster_test_")

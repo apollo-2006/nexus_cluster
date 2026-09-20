@@ -86,12 +86,36 @@ class RaftServer:
                     "commit_index": r.commit_index, "store": r.kv.kv_store}
         return {"error": f"unknown rpc_type {kind!r}"}
 
+    async def _linearizable_read(self, key: str) -> Dict[str, Any]:
+        """Answer a read only after a majority has confirmed we still lead.
+
+        Reading the local store directly was wrong in exactly one case, and it is
+        the case that matters: a leader that has been partitioned away still thinks
+        it leads, and would keep answering with a value the rest of the cluster has
+        already moved past.
+        """
+        read_id, requests = self.raft.read_barrier(self._now())
+        if read_id is None:
+            return {"ok": False, "leader": self.raft.leader_id}
+        for request in requests:
+            asyncio.create_task(self._send(request))
+
+        term = self.raft.current_term
+        deadline = self._now() + 3.0
+        while self._now() < deadline:
+            if self.raft.read_ready(read_id):
+                return {"ok": True, "value": self.raft.kv.get(key)}
+            if self.raft.state != LEADER or self.raft.current_term != term:
+                break
+            await asyncio.sleep(TICK)
+
+        self.raft.cancel_read(read_id)
+        return {"ok": False, "leader": self.raft.leader_id, "error": "leadership not confirmed"}
+
     async def _client_command(self, request: Dict[str, Any]) -> Dict[str, Any]:
         command = request["command"]
         if command.get("op") == "GET":
-            if self.raft.state != LEADER:
-                return {"ok": False, "leader": self.raft.leader_id}
-            return {"ok": True, "value": self.raft.kv.get(command["key"])}
+            return await self._linearizable_read(command["key"])
 
         index = self.raft.propose(command)
         if index is None:

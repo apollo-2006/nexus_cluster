@@ -81,6 +81,14 @@ class RaftNode:
     _state_dirty: bool = False
     _log_dirty_from: int | None = None
 
+    # Leader state for linearizable reads. A round is one batch of heartbeats whose
+    # replies prove this node was still the leader when the round started.
+    _read_round: int = 0
+    _read_acks: set[int] = field(default_factory=set)
+    _read_confirmed: int = 0
+    _next_read_id: int = 0
+    _pending_reads: dict[int, tuple[int, int]] = field(default_factory=dict)  # id -> (round, index)
+
     # ------------------------------------------------------------------ helpers
 
     @property
@@ -174,6 +182,8 @@ class RaftNode:
         if self.state != FOLLOWER:
             self.state = FOLLOWER
             self.votes = set()
+            # Anything waiting on a read barrier is now somebody else's to answer.
+            self._pending_reads = {}
         if now is not None:
             self.reset_election_timer(now)
 
@@ -215,6 +225,10 @@ class RaftNode:
         self.state = LEADER
         self.leader_id = self.node_id
         self.votes = set()
+        self._read_round = 0
+        self._read_acks = set()
+        self._read_confirmed = 0
+        self._pending_reads = {}
         self.next_index = {p: self.last_log_index() + 1 for p in self.peers}
         self.match_index = {p: 0 for p in self.peers}
         # A no-op entry in the new term (section 8 of the paper). A leader may only
@@ -235,7 +249,7 @@ class RaftNode:
             return {**request, "to": peer}
         entries = [{"term": e.term, "command": e.command} for e in self.log[prev - self.snapshot_index:]]
         request = RaftRPC.append_entries(self.current_term, self.node_id, prev, self.term_at(prev),
-                                         entries, self.commit_index)
+                                         entries, self.commit_index, self._read_round)
         return {**request, "to": peer}
 
     # ----------------------------------------------------------------- requests
@@ -279,8 +293,10 @@ class RaftNode:
         return RaftRPC.request_vote_response(self.current_term, granted, self.node_id)
 
     def _handle_append_entries(self, msg: Message, now: float) -> Message:
+        read_round = msg.get("read_round", 0)
         if msg["term"] < self.current_term:
-            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id)
+            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id,
+                                                   read_round=read_round)
 
         # A current leader exists. Candidates concede; everyone restarts the timer.
         self._become_follower(msg["term"], now)
@@ -290,13 +306,14 @@ class RaftNode:
         if prev < self.snapshot_index:
             # Everything this leader is offering up to the snapshot is already
             # applied here. Tell it where to carry on from rather than rejecting.
-            return RaftRPC.append_entries_response(self.current_term, True, self.snapshot_index, self.node_id)
+            return RaftRPC.append_entries_response(self.current_term, True, self.snapshot_index, self.node_id,
+                                                   read_round=read_round)
 
         if prev > self.last_log_index() or self.term_at(prev) != msg["prev_log_term"]:
             # Tell the leader where to back up to, so it does not have to walk back
             # one entry per round trip.
             hint = min(prev, self.last_log_index() + 1)
-            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id, hint)
+            return RaftRPC.append_entries_response(self.current_term, False, 0, self.node_id, hint, read_round)
 
         # Append, truncating only at the first real conflict. Truncating
         # unconditionally would let a delayed, shorter AppendEntries erase entries a
@@ -314,7 +331,8 @@ class RaftNode:
         if msg["leader_commit"] > self.commit_index:
             self.commit_index = min(msg["leader_commit"], index)
             self._apply_committed()
-        return RaftRPC.append_entries_response(self.current_term, True, index, self.node_id)
+        return RaftRPC.append_entries_response(self.current_term, True, index, self.node_id,
+                                               read_round=read_round)
 
     def _handle_install_snapshot(self, msg: Message, now: float) -> Message:
         if msg["term"] < self.current_term:
@@ -391,6 +409,12 @@ class RaftNode:
 
         if msg["rpc_type"] == "AppendEntriesResponse" and self.state == LEADER:
             peer = msg["from"]
+            # Any reply to the round in flight, successful or not, proves this peer
+            # has heard from us this round and still recognises the term.
+            if msg.get("read_round", 0) == self._read_round and self._read_round:
+                self._read_acks.add(peer)
+                if len(self._read_acks) >= self.majority:
+                    self._read_confirmed = max(self._read_confirmed, self._read_round)
             if msg["success"]:
                 self.match_index[peer] = max(self.match_index[peer], msg["match_index"])
                 self.next_index[peer] = self.match_index[peer] + 1
@@ -427,6 +451,56 @@ class RaftNode:
                 self.on_apply(self.last_applied, entry.command)
         if self.snapshot_threshold and self.last_applied - self.snapshot_index >= self.snapshot_threshold:
             self.compact()
+
+    # --------------------------------------------------------------------- reads
+
+    def read_barrier(self, now: float) -> tuple[int | None, list[Message]]:
+        """Begin a linearizable read. Returns (read id, heartbeats to send).
+
+        Answering a read from the leader's own state machine is only safe if this
+        node is still the leader, and a leader cannot tell that by itself: it may
+        have been partitioned away and replaced without hearing about it. So a read
+        is pinned to the current commit index and released once a majority has
+        answered a round of heartbeats started after that point.
+
+        The commit index also has to belong to this term. A fresh leader holds
+        entries it has not yet established are committed (section 8 of the paper),
+        and its no-op entry is what settles that.
+        """
+        if self.state != LEADER:
+            return None, []
+        if self.commit_index == 0 or self.term_at(self.commit_index) != self.current_term:
+            # Nothing committed at all, or nothing committed in this term: either way
+            # this leader does not yet know which entries are committed.
+            return None, []
+
+        self._next_read_id += 1
+        read_id = self._next_read_id
+        self._read_round += 1
+        self._read_acks = {self.node_id}
+        self._pending_reads[read_id] = (self._read_round, self.commit_index)
+
+        if self.cluster_size == 1:
+            self._read_confirmed = self._read_round
+            return read_id, []
+        self.next_heartbeat = now + self.timing.heartbeat
+        return read_id, [self._append_entries_for(peer) for peer in self.peers]
+
+    def read_ready(self, read_id: int) -> bool:
+        """Whether that read can now be answered from the state machine."""
+        pending = self._pending_reads.get(read_id)
+        if pending is None or self.state != LEADER:
+            return False
+        round_number, read_index = pending
+        if self._read_confirmed < round_number:
+            return False  # no majority has confirmed leadership since the barrier
+        if self.last_applied < read_index:
+            return False  # the state machine has not caught up to the read index yet
+        del self._pending_reads[read_id]
+        return True
+
+    def cancel_read(self, read_id: int) -> None:
+        self._pending_reads.pop(read_id, None)
 
     # ------------------------------------------------------------------- client
 
