@@ -14,7 +14,7 @@ let py, cluster, paused = false, speed = 1, last = performance.now(), snap = nul
 async function boot() {
   if (typeof loadPyodide !== 'function') throw new Error('the Pyodide script did not load');
   py = await loadPyodide();
-  for (const f of ['core/__init__.py', 'core/raft.py', 'core/raft_rpc.py', 'core/state_machine.py', 'sim.py']) {
+  for (const f of ['core/__init__.py', 'core/raft.py', 'core/raft_rpc.py', 'core/state_machine.py', 'core/storage.py', 'sim.py']) {
     const text = await (await fetch('py/' + f)).text();
     py.FS.mkdirTree('/app/core');
     py.FS.writeFile('/app/' + f, text);
@@ -24,6 +24,7 @@ async function boot() {
   $('loading').hidden = true;
   $('ring').hidden = false;
   $('write').disabled = false;
+  $('read').disabled = false;
   buildActions();
   // Pressing a node crashes it, or restarts it if it is down. The SVG is redrawn
   // every frame, so a press and its release usually hit different elements and
@@ -125,12 +126,15 @@ function draw() {
   const maxLen = Math.max(...snap.nodes.map((n) => n.log.length));
   const logs = $('logs');
   logs.innerHTML = snap.nodes.map((n) => {
-    const cells = n.log.map((e, i) => {
+    const cells = n.log.map((e) => {
       const label = e.op === 'SET' ? `${e.key}=${e.value}` : e.op === 'NOOP' ? 'no-op' : e.op;
-      return `<span class="cell ${i + 1 > n.commit ? 'uncommitted' : ''}" style="background:${termColor(e.term)}" title="#${i + 1} term ${e.term}: ${label}">${label}</span>`;
+      return `<span class="cell ${e.index > n.commit ? 'uncommitted' : ''}" style="background:${termColor(e.term)}" title="#${e.index} term ${e.term}: ${label}">${label}</span>`;
     }).join('');
-    return `<div class="logrow"><span class="mono small ${n.down ? 'muted' : ''}">node ${n.id}</span><div class="cells">${cells || '<span class="muted small">empty</span>'}</div></div>`;
-  }).join('') + `<p class="small muted" style="margin:6px 0 0">${maxLen} entries in the longest log</p>`;
+    // Entries a snapshot replaced are gone from the log; the state they produced
+    // is in the store instead.
+    const compacted = n.snapshot ? `<span class="cell compacted" title="entries 1 to ${n.snapshot} were compacted into a snapshot">snapshot ≤${n.snapshot}</span>` : '';
+    return `<div class="logrow"><span class="mono small ${n.down ? 'muted' : ''}">node ${n.id}</span><div class="cells">${compacted}${cells || (compacted ? '' : '<span class="muted small">empty</span>')}</div></div>`;
+  }).join('') + `<p class="small muted" style="margin:6px 0 0">${maxLen} entries in the longest log, after compaction</p>`;
 
   for (const n of snap.nodes) {
     const kv = $('kv' + n.id);
@@ -147,6 +151,7 @@ function draw() {
 }
 
 $('write').onclick = () => { cluster.write($('key').value, $('value').value); tick(0); };
+$('read').onclick = () => { cluster.read($('key').value); tick(0); };
 $('speed').oninput = (e) => { speed = Number(e.target.value); $('speedV').textContent = speed + '×'; };
 $('drop').oninput = (e) => { cluster.drop = Number(e.target.value); $('dropV').textContent = Math.round(e.target.value * 100) + '%'; };
 $('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'resume' : 'pause'; last = performance.now(); };

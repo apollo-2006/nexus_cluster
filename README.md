@@ -10,7 +10,9 @@ machines that can crash, stall and lose messages still agree on one ordering of 
 **[Break it in your browser →](https://apollo-2006.github.io/nexus_cluster/)** Five nodes
 running `core/raft.py` under Pyodide on a simulated network. Crash the leader, partition
 nodes, turn up message loss, and write keys while it happens; the logs, terms, election
-timers and every message in flight are drawn live.
+timers and every message in flight are drawn live. Partition the leader and then read from
+it: the read is refused rather than answered from a copy the rest of the cluster has moved
+past.
 
 ## What Raft has to solve
 
@@ -55,9 +57,27 @@ one decision is what lets the same file run in three places:
   can sit on a majority and still be overwritten by a future leader. Each new leader
   appends a no-op in its term so that inherited entries commit without waiting for a
   client write.
-* **Crash and restart.** `restart()` keeps the persistent state (term, vote, log) and
-  drops everything volatile. The node relearns the commit index from the leader and
-  rebuilds its key-value store by re-applying the log.
+* **Persistence.** Term, vote and log reach stable storage *before* the node answers the
+  RPC that changed them. Both halves matter: a node that forgets a vote can vote twice in
+  one term and elect two leaders, and a node that forgets an entry it acknowledged can
+  leave a committed entry held by a minority. `core/storage.py` has three backends behind
+  one interface, so the algorithm itself stays free of I/O: files for a real process,
+  memory for the tests, nothing at all for the browser.
+* **Crash and restart.** `load()` brings back term, vote, log and the latest snapshot, and
+  nothing else. The node relearns the commit index from the leader and rebuilds its store
+  by applying the log again from the snapshot onwards.
+* **Snapshots.** Everything at or below `last_applied` has already reached the state
+  machine, so `compact()` replaces that prefix of the log with a snapshot of the state.
+  Without it the log is the whole history: a restart replays all of it, and a node that has
+  been away is caught up one entry per round trip. When a follower needs entries that have
+  been compacted away, the leader sends `InstallSnapshot` instead of `AppendEntries`, and
+  the follower adopts the state wholesale.
+* **Linearizable reads.** A leader cannot tell by itself that it still leads: partition it
+  and it keeps its state and keeps calling itself the leader. Before answering a read it
+  pins the read to the current commit index and waits for a majority to reply to a round of
+  heartbeats started after that point (the read index of section 6). It also waits for its
+  own no-op to commit, because a fresh leader does not yet know which inherited entries are
+  committed.
 * **Transport.** Messages are length-prefixed JSON over TCP, and every RPC is bounded by a
   timeout: a partitioned peer neither accepts nor refuses, and an unbounded wait on it
   would stall the timer meant to detect it.
@@ -101,6 +121,14 @@ leader failover, a minority partition that must not commit, a healed partition w
 stale leader's entries are overwritten, a restarted node catching up, and 40 seeds of
 random loss, crashes and partitions that must end with every store identical.
 
+Recovering a node in the simulation builds a *new* `RaftNode` over the same storage and
+loads from it, so a test that sees a term, a vote or an entry after a crash is seeing
+something that was really stored. On top of the safety properties, the suite covers the
+three things a prototype usually skips: a vote that survives a restart and is not granted
+twice in one term, a node caught up by `InstallSnapshot` after the entries it missed were
+compacted away, and a partitioned leader that refuses a read it can no longer prove is
+current. Ten more seeds run the whole chaos loop with compaction switched on.
+
 To check the tests can fail, each safety rule was deleted from `raft.py` in turn: voting
 twice per term, skipping the up-to-date log check, accepting stale-term `AppendEntries`,
 skipping the previous-entry consistency check, dropping the new-leader no-op, using a
@@ -112,8 +140,9 @@ state, and all eight are now caught.
 ## Layout
 
 ```
-core/raft.py              the algorithm: elections, replication, commitment
-core/raft_rpc.py          RequestVote / AppendEntries payloads and responses
+core/raft.py              the algorithm: elections, replication, commitment, snapshots
+core/raft_rpc.py          RequestVote / AppendEntries / InstallSnapshot payloads
+core/storage.py           stable storage: files, memory, or nothing
 core/state_machine.py     the key-value store the log drives
 core/node.py              RaftNode as an asyncio TCP server, plus client commands
 network/tcp_transport.py  length-prefixed JSON RPC with bounded timeouts
@@ -124,17 +153,21 @@ web/                      the Pyodide demo
 
 ## Known limits
 
-* **Persistent state is in memory.** Raft requires term, vote and log on disk before a node
-  answers an RPC. The simulation's restart keeps them in memory, which models a restart
-  correctly; a real process that is killed starts empty.
-* **No snapshots or log compaction.** The log grows forever, and a new node catches up by
-  replaying all of it.
 * **Fixed membership.** Five nodes on hardcoded ports; no joint consensus for adding or
-  removing nodes.
-* **Reads go through the leader without a lease or read index**, so a leader that has just
-  been partitioned away can serve a stale read until it hears the new term.
+  removing one.
+* **No pre-vote.** A node that comes back from a partition raises the term of the whole
+  cluster and forces an election it cannot win, which costs an election timeout of
+  availability for nothing.
+* **Snapshots are sent whole.** The paper chunks `InstallSnapshot`; here the state goes in
+  one message, which is fine while a state machine is a few thousand keys and would not be
+  beyond that.
+* **A log truncation rewrites the file.** Appends are appended and fsynced, but the rare
+  case of a new leader overwriting entries this node never committed rewrites the log
+  whole. Honest at these sizes, wrong at real ones.
 * **One connection per RPC.** Simple and bounded, but a connection pool would cut
   heartbeat overhead considerably.
+* **The state machine is a dictionary.** No expiry, no transactions, no iteration order
+  guarantees beyond insertion.
 
 ## License
 

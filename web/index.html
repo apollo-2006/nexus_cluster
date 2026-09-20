@@ -24,6 +24,7 @@
     .logrow { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; margin-bottom: 6px; }
     .cells { display: flex; gap: 3px; flex-wrap: wrap; }
     .cell { min-width: 30px; height: 26px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.68rem; display: flex; align-items: center; justify-content: center; padding: 0 4px; border: 1px solid transparent; color: #05080d; }
+    .cell.compacted { background: #1b2430; color: #7a8ca0; border: 1px dashed #35485e; }
     .cell.uncommitted { opacity: 0.45; border-style: dashed; }
     .events { max-height: 260px; overflow: auto; font-family: var(--font-mono); font-size: 0.78rem; }
     .events div { padding: 2px 0; border-bottom: 1px solid rgba(28, 39, 53, .5); }
@@ -76,6 +77,7 @@
         <input id="key" type="text" value="color" style="width:90px" aria-label="key">
         <input id="value" type="text" value="blue" style="width:90px" aria-label="value">
         <button id="write" disabled>write to leader</button>
+        <button id="read" disabled>read from leader</button>
       </div>
       <div class="ctl" style="display:grid;grid-template-columns:auto 1fr auto;gap:8px 10px;align-items:center;font-size:.85rem">
         <label for="speed">speed</label><input id="speed" type="range" min="0.1" max="3" step="0.1" value="1"><output id="speedV" class="mono">1×</output>

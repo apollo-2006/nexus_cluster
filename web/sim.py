@@ -12,6 +12,7 @@ import json
 import random
 
 from core.raft import LEADER, RaftNode, Timing
+from core.storage import MemoryStorage
 
 TYPE_SHORT = {
     "RequestVote": "vote?",
@@ -35,9 +36,15 @@ class Cluster:
         self.seq = 0
         self.events = []
         self.nodes = {}
+        self.storage = {}
+        self.pending_read = None
         for i in self.ids:
+            # MemoryStorage stands in for each node's disk: restarting one loads
+            # from it, the way a real process reads its directory back.
+            self.storage[i] = MemoryStorage()
             node = RaftNode(i, [p for p in self.ids if p != i], self.timing, random.Random(self.rng.random()),
-                            on_apply=lambda idx, cmd, i=i: self._applied(i, idx, cmd))
+                            on_apply=lambda idx, cmd, i=i: self._applied(i, idx, cmd),
+                            storage=self.storage[i], snapshot_threshold=8)
             node.start(self.now)
             self.nodes[i] = node
         self._last = {i: (n.state, n.current_term) for i, n in self.nodes.items()}
@@ -94,6 +101,7 @@ class Cluster:
                 to = req.pop("to")
                 self._send(i, to, req, "request")
         self._note_transitions()
+        self._check_read()
 
     def _note_transitions(self):
         for i, n in self.nodes.items():
@@ -114,9 +122,16 @@ class Cluster:
 
     def recover(self, i):
         self.down.discard(i)
-        self.nodes[i].restart(self.now)
-        self._last[i] = (self.nodes[i].state, self.nodes[i].current_term)
-        self._event(f"node {i} restarted with its term, vote and log, and nothing else", "info")
+        # A new node object loading from that node's storage: everything it comes
+        # back with was written to disk before the crash.
+        node = RaftNode(i, [p for p in self.ids if p != i], self.timing, random.Random(self.rng.random()),
+                        on_apply=lambda idx, cmd, i=i: self._applied(i, idx, cmd),
+                        storage=self.storage[i], snapshot_threshold=8)
+        node.load(self.now)
+        self.nodes[i] = node
+        self._last[i] = (node.state, node.current_term)
+        self._event(f"node {i} restarted and loaded term {node.current_term}, its vote and "
+                    f"{len(node.log)} log entries from disk", "info")
 
     def toggle_cut(self, i):
         if i in self.cut:
@@ -135,6 +150,40 @@ class Cluster:
         self._event(f"node {leader} appended #{index}: {key} = {value}", "info")
         return index
 
+    def read(self, key):
+        """Start a linearizable read: a barrier, then an answer once a majority replies."""
+        leader = self._leader_id()
+        if leader is None:
+            self._event(f"read {key} refused: no leader", "err")
+            return
+        node = self.nodes[leader]
+        read_id, requests = node.read_barrier(self.now)
+        if read_id is None:
+            self._event(f"read {key} refused: node {leader} has committed nothing in its own term yet", "err")
+            return
+        for request in requests:
+            to = request.pop("to")
+            self._send(leader, to, request, "request")
+        self.pending_read = {"node": leader, "id": read_id, "key": key, "deadline": self.now + 4.0}
+        self._event(f"node {leader} asked a majority to confirm it still leads before reading {key}", "info")
+
+    def _check_read(self):
+        if not self.pending_read:
+            return
+        pending = self.pending_read
+        node = self.nodes[pending["node"]]
+        if node.read_ready(pending["id"]):
+            value = node.kv.get(pending["key"])
+            self.pending_read = None
+            self._event(f"read {pending['key']} = {value if value is not None else 'not set'}, "
+                        f"confirmed by a majority", "ok")
+            return
+        if self.now > pending["deadline"] or node.state != LEADER or pending["node"] in self.down:
+            node.cancel_read(pending["id"])
+            self.pending_read = None
+            self._event(f"read {pending['key']} refused: node {pending['node']} could not reach a majority, "
+                        f"so its copy may be stale", "err")
+
     # ---------------------------------------------------------------- snapshot
 
     def snapshot(self):
@@ -144,10 +193,11 @@ class Cluster:
             nodes.append({
                 "id": i, "state": n.state, "term": n.current_term, "votedFor": n.voted_for,
                 "leader": n.leader_id, "down": i in self.down, "cut": i in self.cut,
-                "commit": n.commit_index, "votes": sorted(n.votes),
+                "commit": n.commit_index, "votes": sorted(n.votes), "snapshot": n.snapshot_index,
                 "timeout": max(0.0, deadline), "timeoutSpan": self.timing.election_max,
-                "log": [{"term": e.term, "op": e.command.get("op"), "key": e.command.get("key"),
-                         "value": e.command.get("value")} for e in n.log],
+                "log": [{"index": n.snapshot_index + k + 1, "term": e.term, "op": e.command.get("op"),
+                         "key": e.command.get("key"), "value": e.command.get("value")}
+                        for k, e in enumerate(n.log)],
                 "store": n.kv.kv_store,
             })
         flight = [{
