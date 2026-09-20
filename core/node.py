@@ -8,20 +8,28 @@ commands.
 """
 
 import asyncio
-from typing import Any, Dict, Tuple
+import os
+from typing import Any, Dict, Optional, Tuple
 
 from core.raft import LEADER, RaftNode, Timing
+from core.storage import FileStorage
 from network.tcp_transport import TCPTransport
 
 TICK = 0.05  # seconds between timer checks; far below every Raft timeout
 
 
 class RaftServer:
-    def __init__(self, node_id: int, addresses: Dict[int, Tuple[str, int]], timing: Timing = Timing()):
+    def __init__(self, node_id: int, addresses: Dict[int, Tuple[str, int]], timing: Timing = Timing(),
+                 data_dir: Optional[str] = None):
         self.node_id = node_id
         self.addresses = addresses
         peers = [n for n in addresses if n != node_id]
-        self.raft = RaftNode(node_id, peers, timing, on_apply=self._on_apply)
+        # One directory per node. A process that comes back reads its term, its vote
+        # and its log out of here rather than starting empty, which is the whole
+        # reason a crashed node can rejoin without endangering anything committed.
+        self.data_dir = data_dir or os.path.join("data", f"node{node_id}")
+        self.raft = RaftNode(node_id, peers, timing, on_apply=self._on_apply,
+                             storage=FileStorage(self.data_dir))
         host, port = addresses[node_id]
         self.transport = TCPTransport(host, port)
         self._last_report = None
@@ -44,7 +52,9 @@ class RaftServer:
         await self.transport.start_listening(self._handle)
         host, port = self.addresses[self.node_id]
         print(f"[node {self.node_id}] listening on {host}:{port}")
-        self.raft.start(self._now())
+        self.raft.load(self._now())
+        print(f"[node {self.node_id}] recovered from {self.data_dir}: term {self.raft.current_term}, "
+              f"voted for {self.raft.voted_for}, {len(self.raft.log)} log entries")
         while True:
             for request in self.raft.tick(self._now()):
                 asyncio.create_task(self._send(request))

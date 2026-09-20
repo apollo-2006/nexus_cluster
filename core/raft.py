@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from core.raft_rpc import RaftRPC
 from core.state_machine import StateMachine
+from core.storage import NullStorage, Storage
 
 FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 
@@ -45,9 +46,13 @@ class RaftNode:
     timing: Timing = field(default_factory=Timing)
     rng: random.Random = field(default_factory=random.Random)
     on_apply: Callable[[int, dict[str, Any]], None] | None = None
+    # Where the persistent state goes. NullStorage remembers nothing, which is what
+    # the browser demo wants; the server uses FileStorage and the tests
+    # MemoryStorage, so a recovered node really does come back with what it stored.
+    storage: Storage = field(default_factory=NullStorage)
 
-    # Persistent state. A real deployment writes these to disk before answering any
-    # RPC; restart() below keeps them and discards everything else.
+    # Persistent state: on stable storage before this node answers the RPC that
+    # changed it. restart() keeps it and discards everything else.
     current_term: int = 0
     voted_for: int | None = None
     log: list[LogEntry] = field(default_factory=list)
@@ -63,6 +68,10 @@ class RaftNode:
     election_deadline: float = 0.0
     next_heartbeat: float = 0.0
     kv: StateMachine = field(default_factory=StateMachine)
+
+    # What still has to reach storage before the next reply goes out.
+    _state_dirty: bool = False
+    _log_dirty_from: int | None = None
 
     # ------------------------------------------------------------------ helpers
 
@@ -88,6 +97,38 @@ class RaftNode:
     def start(self, now: float) -> None:
         self.reset_election_timer(now)
 
+    # ------------------------------------------------------------- persistence
+
+    def _mark_state_dirty(self) -> None:
+        self._state_dirty = True
+
+    def _mark_log_dirty(self, first_index: int) -> None:
+        self._log_dirty_from = first_index if self._log_dirty_from is None else min(self._log_dirty_from, first_index)
+
+    def _flush(self) -> None:
+        """Push everything dirty to storage. Called before any reply leaves."""
+        if self._state_dirty:
+            self.storage.save_state(self.current_term, self.voted_for)
+            self._state_dirty = False
+        if self._log_dirty_from is not None:
+            first = self._log_dirty_from
+            entries = [{"term": e.term, "command": e.command} for e in self.log[first - 1:]]
+            self.storage.save_log(first, entries, 0)
+            self._log_dirty_from = None
+
+    def load(self, now: float) -> None:
+        """Come back from storage: term, vote and log, then start the timer."""
+        saved = self.storage.load()
+        self.current_term = saved.term
+        self.voted_for = saved.voted_for
+        self.log = [LogEntry(e["term"], e["command"]) for e in saved.entries]
+        self.state = FOLLOWER
+        self.leader_id = None
+        self.commit_index = 0
+        self.last_applied = 0
+        self.kv = StateMachine()
+        self.reset_election_timer(now)
+
     def restart(self, now: float) -> None:
         """Crash and come back: keep term, vote and log; lose everything volatile."""
         self.state = FOLLOWER
@@ -103,6 +144,7 @@ class RaftNode:
         if term > self.current_term:
             self.current_term = term
             self.voted_for = None
+            self._mark_state_dirty()
         if self.state != FOLLOWER:
             self.state = FOLLOWER
             self.votes = set()
@@ -120,13 +162,19 @@ class RaftNode:
             return []
 
         if now >= self.election_deadline:
-            return self._start_election(now)
+            requests = self._start_election(now)
+            # The term and the vote for itself are on disk before the first
+            # RequestVote goes out, or a crash could let this node vote again in
+            # the same term for somebody else.
+            self._flush()
+            return requests
         return []
 
     def _start_election(self, now: float) -> list[Message]:
         self.state = CANDIDATE
         self.current_term += 1
         self.voted_for = self.node_id
+        self._mark_state_dirty()
         self.votes = {self.node_id}
         self.leader_id = None
         self.reset_election_timer(now)
@@ -147,6 +195,8 @@ class RaftNode:
         # commit by counting replicas of an entry from its own term, so without one
         # the entries it inherited stay uncommitted until some client writes.
         self.log.append(LogEntry(self.current_term, {"op": "NOOP"}))
+        self._mark_log_dirty(self.last_log_index())
+        self._flush()
         self.next_heartbeat = now  # assert leadership on the very next tick
 
     def _append_entries_for(self, peer: int) -> Message:
@@ -167,10 +217,17 @@ class RaftNode:
             self._become_follower(msg["term"], now if self.state != FOLLOWER else None)
 
         if msg["rpc_type"] == "RequestVote":
-            return self._handle_request_vote(msg, now)
-        if msg["rpc_type"] == "AppendEntries":
-            return self._handle_append_entries(msg, now)
-        raise ValueError(f"unknown request {msg['rpc_type']!r}")
+            response = self._handle_request_vote(msg, now)
+        elif msg["rpc_type"] == "AppendEntries":
+            response = self._handle_append_entries(msg, now)
+        else:
+            raise ValueError(f"unknown request {msg['rpc_type']!r}")
+
+        # Figure 2 is specific about the order: persistent state reaches storage
+        # before the reply that depends on it. A vote or an acknowledged entry that
+        # only ever lived in memory is one a crash can take back.
+        self._flush()
+        return response
 
     def _handle_request_vote(self, msg: Message, now: float) -> Message:
         granted = False
@@ -183,6 +240,7 @@ class RaftNode:
             if up_to_date:
                 granted = True
                 self.voted_for = msg["candidate_id"]
+                self._mark_state_dirty()
                 self.reset_election_timer(now)
         return RaftRPC.request_vote_response(self.current_term, granted, self.node_id)
 
@@ -212,6 +270,7 @@ class RaftNode:
                     continue
                 del self.log[index - 1:]
             self.log.append(LogEntry(raw["term"], raw["command"]))
+            self._mark_log_dirty(index)
 
         if msg["leader_commit"] > self.commit_index:
             self.commit_index = min(msg["leader_commit"], index)
@@ -224,6 +283,7 @@ class RaftNode:
         """Take in a response. May return follow-up requests (a quicker retry)."""
         if msg["term"] > self.current_term:
             self._become_follower(msg["term"], now)
+            self._flush()
             return []
         if msg["term"] < self.current_term:
             return []  # a reply to something from an earlier term
@@ -275,6 +335,10 @@ class RaftNode:
         if self.state != LEADER:
             return None
         self.log.append(LogEntry(self.current_term, command))
+        self._mark_log_dirty(self.last_log_index())
+        # The leader counts itself as one of the replicas, so the entry is on its
+        # own disk before anybody is told it exists.
+        self._flush()
         if self.cluster_size == 1:
             self._advance_commit()
         return self.last_log_index()

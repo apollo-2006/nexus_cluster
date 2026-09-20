@@ -14,10 +14,14 @@ Everything is a function of the seed. Run with `python -m unittest discover test
 """
 
 import heapq
+import os
 import random
+import shutil
+import tempfile
 import unittest
 
 from core.raft import LEADER, RaftNode, Timing
+from core.storage import FileStorage, MemoryStorage
 
 TIMING = Timing(election_min=0.15, election_max=0.30, heartbeat=0.05)
 
@@ -25,15 +29,16 @@ TIMING = Timing(election_min=0.15, election_max=0.30, heartbeat=0.05)
 class Simulation:
     def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02)):
         self.rng = random.Random(seed)
+        self.seed = seed
         self.now = 0.0
         self.drop, self.delay = drop, delay
         self.ids = list(range(1, n + 1))
         self.applied: dict[int, dict[int, dict]] = {i: {} for i in self.ids}
-        self.nodes = {
-            i: RaftNode(i, [p for p in self.ids if p != i], TIMING, random.Random(seed * 100 + i),
-                        on_apply=lambda idx, cmd, i=i: self._record_apply(i, idx, cmd))
-            for i in self.ids
-        }
+        # One storage per node, kept across a crash. Recovering a node builds a new
+        # RaftNode and loads from it, so a test that sees a term, a vote or an entry
+        # after a crash is seeing something that was really stored.
+        self.storage = {i: MemoryStorage() for i in self.ids}
+        self.nodes = {i: self._build(i, seed) for i in self.ids}
         self.down: set[int] = set()
         self.partition: list[set[int]] | None = None
         self.queue: list = []
@@ -42,6 +47,11 @@ class Simulation:
         self.committed: dict[int, tuple] = {}  # index -> (term, command) once any node commits it
         for node in self.nodes.values():
             node.start(self.now)
+
+    def _build(self, i: int, seed: int) -> RaftNode:
+        return RaftNode(i, [p for p in self.ids if p != i], TIMING, random.Random(seed * 100 + i),
+                        on_apply=lambda idx, cmd, i=i: self._record_apply(i, idx, cmd),
+                        storage=self.storage[i])
 
     def _record_apply(self, node: int, index: int, command: dict) -> None:
         self.applied[node][index] = command
@@ -92,8 +102,10 @@ class Simulation:
         self.down.add(i)
 
     def recover(self, i: int) -> None:
+        """Come back as a new process would: nothing but what storage holds."""
         self.down.discard(i)
-        self.nodes[i].restart(self.now)
+        self.nodes[i] = self._build(i, self.seed)
+        self.nodes[i].load(self.now)
 
     def check(self) -> None:
         nodes = list(self.nodes.values())
@@ -245,6 +257,107 @@ class TestRulesDirectly(unittest.TestCase):
         self.assertEqual(follower.handle_request(newer, 0.0)["match_index"], 3)
         follower.handle_request(older, 0.0)  # arrives late
         self.assertEqual(len(follower.log), 3)
+
+
+class TestPersistence(unittest.TestCase):
+    def test_a_recovered_node_comes_back_with_the_log_it_acknowledged(self):
+        sim = Simulation(seed=11)
+        sim.run(2.0)
+        leader = sim.leader()
+        for i in range(5):
+            leader.propose({"op": "SET", "key": f"k{i}", "value": str(i)})
+            sim.run(0.2)
+
+        follower = next(n for n in sim.nodes.values() if n.node_id != leader.node_id)
+        stored = [(e.term, e.command) for e in follower.log]
+        self.assertGreater(len(stored), 5)
+
+        sim.crash(follower.node_id)
+        sim.recover(follower.node_id)
+        recovered = sim.nodes[follower.node_id]
+
+        self.assertEqual([(e.term, e.command) for e in recovered.log], stored)
+        self.assertEqual(recovered.current_term, follower.current_term)
+        # Nothing volatile survives: the store is rebuilt by applying the log again
+        # as the leader tells it what has been committed.
+        self.assertEqual(recovered.kv.kv_store, {})
+        sim.run(1.0)
+        self.assertEqual(recovered.kv.kv_store, sim.leader().kv.kv_store)
+
+    def test_a_vote_survives_a_crash(self):
+        # The point of persisting votedFor: a node that forgets it can vote twice in
+        # one term, and two candidates can both reach a majority.
+        storage = MemoryStorage()
+        node = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=storage)
+        node.start(0.0)
+        granted = node.handle_request(
+            {"rpc_type": "RequestVote", "term": 5, "candidate_id": 2, "last_log_index": 0, "last_log_term": 0}, 0.0)
+        self.assertTrue(granted["vote_granted"])
+
+        rebooted = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=storage)
+        rebooted.load(0.0)
+        self.assertEqual((rebooted.current_term, rebooted.voted_for), (5, 2))
+        second = rebooted.handle_request(
+            {"rpc_type": "RequestVote", "term": 5, "candidate_id": 3, "last_log_index": 0, "last_log_term": 0}, 0.0)
+        self.assertFalse(second["vote_granted"], "voted twice in one term after a restart")
+
+    def test_a_conflicting_suffix_is_replaced_on_disk_too(self):
+        storage = MemoryStorage()
+        node = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=storage)
+        node.start(0.0)
+        three = [{"term": 1, "command": {"op": "SET", "key": "a", "value": str(i)}} for i in range(3)]
+        node.handle_request({"rpc_type": "AppendEntries", "term": 1, "leader_id": 2, "prev_log_index": 0,
+                             "prev_log_term": 0, "entries": three, "leader_commit": 0}, 0.0)
+        self.assertEqual(len(storage.load().entries), 3)
+
+        # A new leader overwrites from index 2 on.
+        replacement = [{"term": 2, "command": {"op": "SET", "key": "b", "value": "new"}}]
+        node.handle_request({"rpc_type": "AppendEntries", "term": 2, "leader_id": 3, "prev_log_index": 1,
+                             "prev_log_term": 1, "entries": replacement, "leader_commit": 0}, 0.0)
+        stored = storage.load().entries
+        self.assertEqual(len(stored), 2)
+        self.assertEqual(stored[1]["command"]["key"], "b")
+
+
+class TestFileStorage(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="nexus_cluster_test_")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_state_and_log_round_trip(self):
+        storage = FileStorage(self.dir)
+        storage.save_state(7, 3)
+        storage.save_log(1, [{"term": 7, "command": {"op": "SET", "key": "a", "value": "1"}}], 0)
+        storage.save_log(2, [{"term": 7, "command": {"op": "SET", "key": "b", "value": "2"}}], 0)
+
+        loaded = FileStorage(self.dir).load()
+        self.assertEqual((loaded.term, loaded.voted_for), (7, 3))
+        self.assertEqual([e["command"]["key"] for e in loaded.entries], ["a", "b"])
+
+    def test_a_torn_final_record_is_dropped_and_the_rest_survive(self):
+        storage = FileStorage(self.dir)
+        storage.save_log(1, [{"term": 1, "command": {"op": "SET", "key": "a", "value": "1"}},
+                             {"term": 1, "command": {"op": "SET", "key": "b", "value": "2"}}], 0)
+        # A crash during an append: the last line never finished.
+        with open(os.path.join(self.dir, "log.jsonl"), "ab") as handle:
+            handle.write(b'{"term": 1, "command": {"op": "SE')
+
+        loaded = FileStorage(self.dir).load()
+        self.assertEqual([e["command"]["key"] for e in loaded.entries], ["a", "b"])
+
+    def test_a_node_restarted_from_a_directory_keeps_its_term_and_log(self):
+        node = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=FileStorage(self.dir))
+        node.start(0.0)
+        node.handle_request({"rpc_type": "AppendEntries", "term": 4, "leader_id": 2, "prev_log_index": 0,
+                             "prev_log_term": 0,
+                             "entries": [{"term": 4, "command": {"op": "SET", "key": "x", "value": "1"}}],
+                             "leader_commit": 1}, 0.0)
+
+        rebooted = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=FileStorage(self.dir))
+        rebooted.load(0.0)
+        self.assertEqual(rebooted.current_term, 4)
+        self.assertEqual(len(rebooted.log), 1)
+        self.assertEqual(rebooted.log[0].command["key"], "x")
 
 
 class TestChaos(unittest.TestCase):
