@@ -20,7 +20,7 @@ TICK = 0.05  # seconds between timer checks; far below every Raft timeout
 
 class RaftServer:
     def __init__(self, node_id: int, addresses: Dict[int, Tuple[str, int]], timing: Timing = Timing(),
-                 data_dir: Optional[str] = None):
+                 data_dir: Optional[str] = None, snapshot_threshold: int = 64):
         self.node_id = node_id
         self.addresses = addresses
         peers = [n for n in addresses if n != node_id]
@@ -28,8 +28,11 @@ class RaftServer:
         # and its log out of here rather than starting empty, which is the whole
         # reason a crashed node can rejoin without endangering anything committed.
         self.data_dir = data_dir or os.path.join("data", f"node{node_id}")
+        # Compact once the applied prefix is this long. Without it the log is the
+        # whole history: a restart replays all of it, and a node that has been away
+        # is caught up one entry at a time.
         self.raft = RaftNode(node_id, peers, timing, on_apply=self._on_apply,
-                             storage=FileStorage(self.data_dir))
+                             storage=FileStorage(self.data_dir), snapshot_threshold=snapshot_threshold)
         host, port = addresses[node_id]
         self.transport = TCPTransport(host, port)
         self._last_report = None
@@ -79,7 +82,8 @@ class RaftServer:
         if kind == "Status":
             r = self.raft
             return {"node": self.node_id, "state": r.state, "term": r.current_term, "leader": r.leader_id,
-                    "log_length": len(r.log), "commit_index": r.commit_index, "store": r.kv.kv_store}
+                    "log_length": len(r.log), "snapshot_index": r.snapshot_index,
+                    "commit_index": r.commit_index, "store": r.kv.kv_store}
         return {"error": f"unknown rpc_type {kind!r}"}
 
     async def _client_command(self, request: Dict[str, Any]) -> Dict[str, Any]:

@@ -27,7 +27,7 @@ TIMING = Timing(election_min=0.15, election_max=0.30, heartbeat=0.05)
 
 
 class Simulation:
-    def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02)):
+    def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02), snapshot_threshold: int = 0):
         self.rng = random.Random(seed)
         self.seed = seed
         self.now = 0.0
@@ -37,6 +37,7 @@ class Simulation:
         # One storage per node, kept across a crash. Recovering a node builds a new
         # RaftNode and loads from it, so a test that sees a term, a vote or an entry
         # after a crash is seeing something that was really stored.
+        self.snapshot_threshold = snapshot_threshold
         self.storage = {i: MemoryStorage() for i in self.ids}
         self.nodes = {i: self._build(i, seed) for i in self.ids}
         self.down: set[int] = set()
@@ -51,7 +52,7 @@ class Simulation:
     def _build(self, i: int, seed: int) -> RaftNode:
         return RaftNode(i, [p for p in self.ids if p != i], TIMING, random.Random(seed * 100 + i),
                         on_apply=lambda idx, cmd, i=i: self._record_apply(i, idx, cmd),
-                        storage=self.storage[i])
+                        storage=self.storage[i], snapshot_threshold=self.snapshot_threshold)
 
     def _record_apply(self, node: int, index: int, command: dict) -> None:
         self.applied[node][index] = command
@@ -113,8 +114,11 @@ class Simulation:
             if n.state == LEADER:
                 prior = self.leaders_by_term.setdefault(n.current_term, n.node_id)
                 assert prior == n.node_id, f"two leaders in term {n.current_term}: {prior} and {n.node_id}"
-            for idx in range(1, n.commit_index + 1):
-                entry = (n.log[idx - 1].term, n.log[idx - 1].command)
+            for idx in range(n.snapshot_index + 1, n.commit_index + 1):
+                held = n.entry_at(idx)
+                if held is None:
+                    continue
+                entry = (held.term, held.command)
                 prior = self.committed.setdefault(idx, entry)
                 assert prior == entry, f"index {idx} committed as {prior} and {entry}"
         # Log matching.
@@ -122,18 +126,23 @@ class Simulation:
             for b in nodes:
                 if a.node_id >= b.node_id:
                     continue
-                upto = min(len(a.log), len(b.log))
-                for idx in range(upto, 0, -1):
-                    if a.log[idx - 1].term == b.log[idx - 1].term:
-                        assert [(e.term, e.command) for e in a.log[:idx]] == [(e.term, e.command) for e in b.log[:idx]], \
+                # Only the indices both still hold: a snapshot has thrown the rest away.
+                low = max(a.snapshot_index, b.snapshot_index) + 1
+                upto = min(a.last_log_index(), b.last_log_index())
+                for idx in range(upto, low - 1, -1):
+                    if a.term_at(idx) == b.term_at(idx):
+                        shared = range(low, idx + 1)
+                        assert [(a.entry_at(i).term, a.entry_at(i).command) for i in shared] == \
+                               [(b.entry_at(i).term, b.entry_at(i).command) for i in shared], \
                             f"logs of {a.node_id} and {b.node_id} share term at {idx} but differ before it"
                         break
         # Leader completeness: a leader holds every entry committed so far.
         for n in nodes:
             if n.state == LEADER and n.node_id not in self.down:
                 for idx, (term, command) in self.committed.items():
-                    if term < n.current_term:
-                        assert idx <= len(n.log) and (n.log[idx - 1].term, n.log[idx - 1].command) == (term, command), \
+                    if term < n.current_term and idx > n.snapshot_index:
+                        held = n.entry_at(idx)
+                        assert held is not None and (held.term, held.command) == (term, command), \
                             f"leader {n.node_id} of term {n.current_term} is missing committed index {idx}"
         # State machine safety.
         for idx in {k for applied in self.applied.values() for k in applied}:
@@ -317,6 +326,99 @@ class TestPersistence(unittest.TestCase):
         stored = storage.load().entries
         self.assertEqual(len(stored), 2)
         self.assertEqual(stored[1]["command"]["key"], "b")
+
+
+class TestSnapshots(unittest.TestCase):
+    def write(self, sim, count, prefix="k"):
+        for i in range(count):
+            for _ in range(200):
+                leader = sim.leader()
+                if leader and leader.propose({"op": "SET", "key": f"{prefix}{i}", "value": str(i)}):
+                    break
+                sim.run(0.05)
+            sim.run(0.02)
+
+    def test_compaction_drops_the_applied_prefix_and_reads_still_work(self):
+        sim = Simulation(seed=21, snapshot_threshold=10)
+        sim.run(2.0)
+        self.write(sim, 40)
+        sim.run(1.0)
+
+        leader = sim.leader()
+        self.assertGreater(leader.snapshot_index, 0, "nothing was compacted")
+        self.assertLess(len(leader.log), 40, "the log still holds the applied prefix")
+        self.assertEqual(leader.last_log_index(), leader.snapshot_index + len(leader.log))
+        # The state the discarded entries produced is still there.
+        self.assertEqual(leader.kv.get("k0"), "0")
+        self.assertEqual(leader.kv.get("k39"), "39")
+
+    def test_a_node_that_missed_the_compacted_entries_is_sent_a_snapshot(self):
+        sim = Simulation(seed=22, snapshot_threshold=5)
+        sim.run(2.0)
+        follower = next(n for n in sim.nodes.values() if n.state != LEADER)
+        sim.crash(follower.node_id)
+
+        # Long enough that everything it missed has been compacted away.
+        self.write(sim, 40)
+        sim.run(1.0)
+        leader = sim.leader()
+        self.assertGreater(leader.snapshot_index, 1)
+
+        sim.recover(follower.node_id)
+        sim.run(2.0)
+        caught_up = sim.nodes[follower.node_id]
+        self.assertGreater(caught_up.snapshot_index, 0, "was not sent a snapshot")
+        self.assertEqual(caught_up.kv.kv_store, sim.leader().kv.kv_store)
+
+    def test_a_delayed_snapshot_does_not_move_a_node_backwards(self):
+        node = RaftNode(1, [2, 3], TIMING, random.Random(1))
+        node.start(0.0)
+        for index in (5, 3):
+            node.handle_request({"rpc_type": "InstallSnapshot", "term": 1, "leader_id": 2,
+                                 "last_included_index": index, "last_included_term": 1,
+                                 "state": {"kv": {"at": str(index)}}}, 0.0)
+        self.assertEqual(node.snapshot_index, 5)
+        self.assertEqual(node.kv.get("at"), "5")
+
+    def test_a_restart_recovers_from_the_snapshot_and_the_entries_after_it(self):
+        storage = MemoryStorage()
+        node = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=storage, snapshot_threshold=3)
+        node.start(0.0)
+        entries = [{"term": 1, "command": {"op": "SET", "key": f"k{i}", "value": str(i)}} for i in range(5)]
+        node.handle_request({"rpc_type": "AppendEntries", "term": 1, "leader_id": 2, "prev_log_index": 0,
+                             "prev_log_term": 0, "entries": entries, "leader_commit": 4}, 0.0)
+        self.assertEqual(node.snapshot_index, 4, "the applied prefix should have been compacted")
+
+        rebooted = RaftNode(1, [2, 3], TIMING, random.Random(1), storage=storage)
+        rebooted.load(0.0)
+        self.assertEqual(rebooted.snapshot_index, 4)
+        self.assertEqual(rebooted.last_applied, 4)
+        # Four of the five commands come back through the snapshot rather than the
+        # log, which no longer holds them.
+        self.assertEqual(rebooted.kv.get("k0"), "0")
+        self.assertEqual(rebooted.last_log_index(), 5)
+
+    def test_safety_holds_with_compaction_on(self):
+        for seed in range(50, 60):
+            sim = Simulation(seed=seed, drop=0.1, delay=(0.001, 0.05), snapshot_threshold=5)
+            rng = random.Random(seed)
+            for step in range(40):
+                event = rng.random()
+                if event < 0.15 and len(sim.down) < 2:
+                    sim.crash(rng.choice([i for i in sim.ids if i not in sim.down]))
+                elif event < 0.35 and sim.down:
+                    sim.recover(rng.choice(sorted(sim.down)))
+                leader = sim.leader()
+                if leader:
+                    leader.propose({"op": "SET", "key": f"s{step % 7}", "value": str(step)})
+                sim.run(0.1)
+            for i in sorted(sim.down):
+                sim.recover(i)
+            sim.run(3.0)
+            stores = {str(n.kv.kv_store) for n in sim.nodes.values()}
+            self.assertEqual(len(stores), 1, f"seed {seed}: stores differ after healing: {stores}")
+            self.assertTrue(any(n.snapshot_index > 0 for n in sim.nodes.values()),
+                            f"seed {seed}: nothing was compacted")
 
 
 class TestFileStorage(unittest.TestCase):

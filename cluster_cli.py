@@ -57,7 +57,8 @@ async def status() -> None:
             print(f"node {node}: down")
         else:
             print(f"node {node}: term {reply['term']} {reply['state']:<9} leader {reply['leader']}  "
-                  f"log {reply['log_length']}  committed {reply['commit_index']}  {reply['store']}")
+                  f"log {reply['log_length']}  snapshot {reply.get('snapshot_index', 0)}  "
+                  f"committed {reply['commit_index']}  {reply['store']}")
 
 
 def main(argv: list[str]) -> None:

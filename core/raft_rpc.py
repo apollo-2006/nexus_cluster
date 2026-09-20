@@ -51,6 +51,29 @@ class RaftRPC:
         }
 
     @staticmethod
+    def install_snapshot(term: int, leader_id: int, last_included_index: int,
+                         last_included_term: int, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Sent instead of AppendEntries when the entries a follower needs are gone.
+
+        The paper splits a snapshot over several chunked RPCs. This sends it whole,
+        which is honest at the size these state machines reach and keeps the
+        follower's side a single atomic step.
+        """
+        return {
+            "rpc_type": "InstallSnapshot",
+            "term": term,
+            "leader_id": leader_id,
+            "last_included_index": last_included_index,
+            "last_included_term": last_included_term,
+            "state": state,
+        }
+
+    @staticmethod
+    def install_snapshot_response(term: int, follower_id: int, match_index: int) -> Dict[str, Any]:
+        return {"rpc_type": "InstallSnapshotResponse", "term": term, "from": follower_id,
+                "match_index": match_index}
+
+    @staticmethod
     def encode(payload: Dict[str, Any]) -> bytes:
         return json.dumps(payload).encode("utf-8")
 

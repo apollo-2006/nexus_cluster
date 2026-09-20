@@ -56,6 +56,14 @@ class RaftNode:
     current_term: int = 0
     voted_for: int | None = None
     log: list[LogEntry] = field(default_factory=list)
+    # Everything at or below snapshot_index has been applied and thrown away; the
+    # state it produced is in the state machine instead. The log holds indices
+    # snapshot_index + 1 onwards.
+    snapshot_index: int = 0
+    snapshot_term: int = 0
+    # Entries to keep past the last applied one before compacting. Zero never
+    # compacts, which is what the browser demo and most tests want.
+    snapshot_threshold: int = 0
 
     # Volatile state.
     state: str = FOLLOWER
@@ -84,10 +92,22 @@ class RaftNode:
         return self.cluster_size // 2 + 1
 
     def last_log_index(self) -> int:
-        return len(self.log)
+        return self.snapshot_index + len(self.log)
+
+    def entry_at(self, index: int) -> LogEntry | None:
+        """The entry at a 1-based log index, or None if a snapshot swallowed it."""
+        position = index - self.snapshot_index - 1
+        if position < 0 or position >= len(self.log):
+            return None
+        return self.log[position]
 
     def term_at(self, index: int) -> int:
-        return self.log[index - 1].term if index > 0 else 0
+        if index <= 0:
+            return 0
+        if index == self.snapshot_index:
+            return self.snapshot_term
+        entry = self.entry_at(index)
+        return entry.term if entry else 0
 
     def reset_election_timer(self, now: float) -> None:
         # A fresh random timeout every time. A fixed one means two nodes that split
@@ -112,8 +132,8 @@ class RaftNode:
             self._state_dirty = False
         if self._log_dirty_from is not None:
             first = self._log_dirty_from
-            entries = [{"term": e.term, "command": e.command} for e in self.log[first - 1:]]
-            self.storage.save_log(first, entries, 0)
+            entries = [{"term": e.term, "command": e.command} for e in self.log[first - self.snapshot_index - 1:]]
+            self.storage.save_log(first, entries, self.snapshot_index)
             self._log_dirty_from = None
 
     def load(self, now: float) -> None:
@@ -124,9 +144,15 @@ class RaftNode:
         self.log = [LogEntry(e["term"], e["command"]) for e in saved.entries]
         self.state = FOLLOWER
         self.leader_id = None
-        self.commit_index = 0
-        self.last_applied = 0
         self.kv = StateMachine()
+        self.snapshot_index, self.snapshot_term = saved.snapshot_index, saved.snapshot_term
+        if saved.snapshot is not None:
+            # The snapshot is the applied prefix of the log, so recovery starts from
+            # it rather than from nothing: those commands are not in the log to
+            # replay any more.
+            self.kv.restore(saved.snapshot)
+        self.commit_index = self.snapshot_index
+        self.last_applied = self.snapshot_index
         self.reset_election_timer(now)
 
     def restart(self, now: float) -> None:
@@ -201,7 +227,13 @@ class RaftNode:
 
     def _append_entries_for(self, peer: int) -> Message:
         prev = self.next_index[peer] - 1
-        entries = [{"term": e.term, "command": e.command} for e in self.log[prev:]]
+        if prev < self.snapshot_index:
+            # The entries this peer is missing were compacted away. The state they
+            # produced is all that is left, so send that instead.
+            request = RaftRPC.install_snapshot(self.current_term, self.node_id, self.snapshot_index,
+                                               self.snapshot_term, self.kv.snapshot())
+            return {**request, "to": peer}
+        entries = [{"term": e.term, "command": e.command} for e in self.log[prev - self.snapshot_index:]]
         request = RaftRPC.append_entries(self.current_term, self.node_id, prev, self.term_at(prev),
                                          entries, self.commit_index)
         return {**request, "to": peer}
@@ -220,6 +252,8 @@ class RaftNode:
             response = self._handle_request_vote(msg, now)
         elif msg["rpc_type"] == "AppendEntries":
             response = self._handle_append_entries(msg, now)
+        elif msg["rpc_type"] == "InstallSnapshot":
+            response = self._handle_install_snapshot(msg, now)
         else:
             raise ValueError(f"unknown request {msg['rpc_type']!r}")
 
@@ -253,6 +287,11 @@ class RaftNode:
         self.leader_id = msg["leader_id"]
 
         prev = msg["prev_log_index"]
+        if prev < self.snapshot_index:
+            # Everything this leader is offering up to the snapshot is already
+            # applied here. Tell it where to carry on from rather than rejecting.
+            return RaftRPC.append_entries_response(self.current_term, True, self.snapshot_index, self.node_id)
+
         if prev > self.last_log_index() or self.term_at(prev) != msg["prev_log_term"]:
             # Tell the leader where to back up to, so it does not have to walk back
             # one entry per round trip.
@@ -268,7 +307,7 @@ class RaftNode:
             if index <= self.last_log_index():
                 if self.term_at(index) == raw["term"]:
                     continue
-                del self.log[index - 1:]
+                del self.log[index - self.snapshot_index - 1:]
             self.log.append(LogEntry(raw["term"], raw["command"]))
             self._mark_log_dirty(index)
 
@@ -276,6 +315,54 @@ class RaftNode:
             self.commit_index = min(msg["leader_commit"], index)
             self._apply_committed()
         return RaftRPC.append_entries_response(self.current_term, True, index, self.node_id)
+
+    def _handle_install_snapshot(self, msg: Message, now: float) -> Message:
+        if msg["term"] < self.current_term:
+            return RaftRPC.install_snapshot_response(self.current_term, self.node_id, 0)
+
+        self._become_follower(msg["term"], now)
+        self.leader_id = msg["leader_id"]
+
+        last_index, last_term = msg["last_included_index"], msg["last_included_term"]
+        if last_index <= self.snapshot_index:
+            # Already at least this far along; a delayed snapshot must not move this
+            # node backwards.
+            return RaftRPC.install_snapshot_response(self.current_term, self.node_id, self.last_log_index())
+
+        # Keep the tail of the log if it continues from the snapshot, since those
+        # entries are newer than it. Otherwise the log is entirely superseded.
+        if self.term_at(last_index) == last_term and last_index <= self.last_log_index():
+            self.log = self.log[last_index - self.snapshot_index:]
+        else:
+            self.log = []
+
+        self.kv.restore(msg["state"])
+        self.snapshot_index, self.snapshot_term = last_index, last_term
+        self.commit_index = max(self.commit_index, last_index)
+        self.last_applied = last_index
+        self.storage.save_snapshot(last_index, last_term, msg["state"],
+                                   [{"term": e.term, "command": e.command} for e in self.log])
+        self._log_dirty_from = None
+        return RaftRPC.install_snapshot_response(self.current_term, self.node_id, self.last_log_index())
+
+    def compact(self) -> bool:
+        """Replace the applied prefix of the log with a snapshot of the state.
+
+        A log that only grows costs a restarting node the whole history and a
+        lagging one every entry ever written. Everything at or below last_applied
+        has already reached the state machine, so the state machine is a complete
+        substitute for it.
+        """
+        if self.last_applied <= self.snapshot_index:
+            return False
+        keep_from = self.last_applied - self.snapshot_index
+        self.snapshot_term = self.term_at(self.last_applied)
+        self.snapshot_index = self.last_applied
+        self.log = self.log[keep_from:]
+        self.storage.save_snapshot(self.snapshot_index, self.snapshot_term, self.kv.snapshot(),
+                                   [{"term": e.term, "command": e.command} for e in self.log])
+        self._log_dirty_from = None
+        return True
 
     # ---------------------------------------------------------------- responses
 
@@ -295,6 +382,13 @@ class RaftNode:
                     self._become_leader(now)
             return []
 
+        if msg["rpc_type"] == "InstallSnapshotResponse" and self.state == LEADER:
+            peer = msg["from"]
+            self.match_index[peer] = max(self.match_index[peer], msg["match_index"])
+            self.next_index[peer] = self.match_index[peer] + 1
+            self._advance_commit()
+            return []
+
         if msg["rpc_type"] == "AppendEntriesResponse" and self.state == LEADER:
             peer = msg["from"]
             if msg["success"]:
@@ -304,6 +398,8 @@ class RaftNode:
                 return []
             # Back up and retry now rather than waiting a heartbeat.
             self.next_index[peer] = max(1, min(self.next_index[peer] - 1, msg.get("conflict_index") or 1))
+            # Below the snapshot there is nothing left to send one entry at a time,
+            # and _append_entries_for turns into an InstallSnapshot.
             return [self._append_entries_for(peer)]
         return []
 
@@ -311,7 +407,7 @@ class RaftNode:
         # The highest index stored on a majority. Only entries from the current term
         # are committed by counting replicas (Figure 8 in the paper): an older entry
         # on a majority can still be overwritten by a future leader.
-        for n in range(self.last_log_index(), self.commit_index, -1):
+        for n in range(self.last_log_index(), max(self.commit_index, self.snapshot_index), -1):
             if self.term_at(n) != self.current_term:
                 break
             replicas = 1 + sum(1 for p in self.peers if self.match_index[p] >= n)
@@ -322,11 +418,15 @@ class RaftNode:
 
     def _apply_committed(self) -> None:
         while self.last_applied < self.commit_index:
+            entry = self.entry_at(self.last_applied + 1)
+            if entry is None:
+                break  # waiting on a snapshot that covers this index
             self.last_applied += 1
-            command = self.log[self.last_applied - 1].command
-            self.kv.apply(command)
+            self.kv.apply(entry.command)
             if self.on_apply:
-                self.on_apply(self.last_applied, command)
+                self.on_apply(self.last_applied, entry.command)
+        if self.snapshot_threshold and self.last_applied - self.snapshot_index >= self.snapshot_threshold:
+            self.compact()
 
     # ------------------------------------------------------------------- client
 

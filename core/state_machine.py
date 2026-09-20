@@ -23,3 +23,11 @@ class StateMachine:
 
     def get(self, key: str):
         return self.kv_store.get(key)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The whole state, which is what a snapshot replaces a log prefix with."""
+        return {"kv": dict(self.kv_store)}
+
+    def restore(self, snapshot: Dict[str, Any]) -> None:
+        """Adopt a snapshot taken elsewhere, discarding whatever is here."""
+        self.kv_store = dict(snapshot.get("kv", {}))
