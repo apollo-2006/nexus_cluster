@@ -1,4 +1,4 @@
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 
 class StateMachine:
@@ -9,10 +9,14 @@ class StateMachine:
     ends up holding the same store.
     """
 
+    # True when applied state outlives the process, so compacting the log needs no
+    # snapshot and a restart has nothing to replay.
+    durable = False
+
     def __init__(self):
         self.kv_store: Dict[str, str] = {}
 
-    def apply(self, command: Dict[str, Any]) -> None:
+    def apply(self, command: Dict[str, Any], index: int = 0) -> None:
         op = command.get("op")
         if op == "SET":
             self.kv_store[command["key"]] = command["value"]
@@ -23,6 +27,11 @@ class StateMachine:
 
     def get(self, key: str):
         return self.kv_store.get(key)
+
+    def scan(self, start: str, end: str = "", limit: int = -1) -> List[Tuple[str, Any]]:
+        """Keys with start <= key < end, in order. An empty end is no bound."""
+        keys = sorted(k for k in self.kv_store if k >= start and (not end or k < end))
+        return [(k, self.kv_store[k]) for k in (keys if limit < 0 else keys[:limit])]
 
     def snapshot(self) -> Dict[str, Any]:
         """The whole state, which is what a snapshot replaces a log prefix with."""

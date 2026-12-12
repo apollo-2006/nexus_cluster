@@ -62,7 +62,8 @@ one decision is what lets the same file run in three places:
   one term and elect two leaders, and a node that forgets an entry it acknowledged can
   leave a committed entry held by a minority. `core/storage.py` has three backends behind
   one interface, so the algorithm itself stays free of I/O: files for a real process,
-  memory for the tests, nothing at all for the browser.
+  memory for the tests, nothing at all for the browser. `core/nexus_storage.py` is a
+  fourth, described below.
 * **Crash and restart.** `load()` brings back term, vote, log and the latest snapshot, and
   nothing else. The node relearns the commit index from the leader and rebuilds its store
   by applying the log again from the snapshot onwards.
@@ -78,13 +79,41 @@ one decision is what lets the same file run in three places:
   heartbeats started after that point (the read index of section 6). It also waits for its
   own no-op to commit, because a fresh leader does not yet know which inherited entries are
   committed.
+* **Sending.** A write goes out to every peer as soon as the leader has it on disk rather
+  than with the next heartbeat, and the client is answered the moment a majority has it.
 * **Transport.** Messages are length-prefixed JSON over TCP, and every RPC is bounded by a
   timeout: a partitioned peer neither accepts nor refuses, and an unbounded wait on it
   would stall the timer meant to detect it.
 
+## On nexus_db
+
+`--engine nexus` puts a node's whole disk in one [nexus_db](https://github.com/apollo-2006/nexus_db),
+the LSM storage engine next door: the Raft log, the vote, and the key-value store the log
+drives. Build it beside this repository with `make`, or point `NEXUS_LIB` at the library.
+
+One database rather than three files is what makes the pieces agree after a crash. The
+engine has a single write-ahead log, so what survives is always a prefix of what was
+written, and a batch of writes survives whole or not at all.
+
+* **Exactly once.** Applying an entry writes its effect and its index in one batch, so a
+  restart knows precisely where the store is. Those batches are not synced: the entry they
+  came from already is, and the next synced write takes them down with it.
+* **No snapshot to write.** The store is on disk already, so compacting the log only deletes
+  the entries the store has absorbed. Writing a snapshot file costs more the more there is
+  in the store; this does not. On NVMe, with 100 byte values:
+
+  | keys in the store | snapshot file | nexus_db |
+  |---|---|---|
+  | 1,000 | 11.4 ms | 0.6 ms |
+  | 100,000 | 34.8 ms | 0.8 ms |
+
+* **Refusing a log that lost something.** Entries reach the log before their effects reach
+  the store, so a store that is ahead of its log means the disk lost an entry the node
+  acknowledged. It stops rather than rejoining the vote.
+
 ## Run a cluster
 
-Requires Python 3.11 or newer. No dependencies.
+Requires Python 3.11 or newer. No dependencies, unless you add `--engine nexus`.
 
 ```bash
 git clone https://github.com/apollo-2006/nexus_cluster.git
@@ -99,6 +128,7 @@ python cluster_cli.py node 5
 
 python cluster_cli.py set color blue   # goes to whichever node is leader
 python cluster_cli.py get color
+python cluster_cli.py scan a m         # every key from a up to but not including m
 python cluster_cli.py status           # each node's term, role, leader, log and store
 ```
 
@@ -137,17 +167,51 @@ unconditionally. The random simulation caught six of the eight. The last two nee
 message orderings it almost never produces, so each has a direct test on hand-built
 state, and all eight are now caught.
 
+### Killing real processes
+
+Everything above calls `RaftNode` directly, so none of it can see a mistake in the server
+around it. `tests/kill.py` runs five processes on real sockets and disks and sends them
+`SIGKILL` at random, the leader more often than chance and sometimes all five at once,
+while clients write and read. Each key has one writer and its values only grow, which turns
+linearizability into arithmetic: a read returns at least the last value acknowledged before
+it started, at most the last one sent before it ended, and never less than a read that
+finished before it began.
+
+```bash
+python -m tests.kill --engine nexus --seconds 40 --seed 11
+```
+
+Six runs of 40 seconds, three on each engine, all five nodes sharing one NVMe drive: 379
+kills and 71,067 acknowledged writes, none lost and no stale read. A write takes about 9 ms
+at the median and 17 ms at p99 while this is going on. The harness works in the temporary
+directory, so set `TMPDIR` to a real disk if yours is in memory.
+
+It was written after reading the server turned up bugs that 25 passing tests had nothing
+to say about. `InstallSnapshot` was never routed, so a node that fell behind a compaction
+came back to 0 of 151 keys and stayed there. An entry appended after a torn one was lost at
+the next restart, acknowledged or not. A crash between writing a snapshot and trimming the
+log counted the same entries twice. Each of the three has a test, and as with the safety
+rules, each fix was taken out again to see its test fail. The socket also opened before the
+vote had been read back, a window too short for any of this to hit; it opens after now.
+
+`kill -9` leaves the page cache alone, so none of this shows what a power cut would do. The
+order of the syncs is argued for in the comments, not tested.
+
 ## Layout
 
 ```
 core/raft.py              the algorithm: elections, replication, commitment, snapshots
 core/raft_rpc.py          RequestVote / AppendEntries / InstallSnapshot payloads
 core/storage.py           stable storage: files, memory, or nothing
+core/nexus_storage.py     stable storage and the store itself, in one nexus_db
+core/nexus.py             the nexus_db shared library through ctypes
 core/state_machine.py     the key-value store the log drives
 core/node.py              RaftNode as an asyncio TCP server, plus client commands
 network/tcp_transport.py  length-prefixed JSON RPC with bounded timeouts
 cluster_cli.py            start a node, or set/get/status against the cluster
 tests/test_raft.py        deterministic simulation and safety checks
+tests/test_storage.py     what each storage holds after a crash
+tests/kill.py             real processes under kill -9
 web/                      the Pyodide demo
 ```
 
@@ -161,13 +225,15 @@ web/                      the Pyodide demo
 * **Snapshots are sent whole.** The paper chunks `InstallSnapshot`; here the state goes in
   one message, which is fine while a state machine is a few thousand keys and would not be
   beyond that.
-* **A log truncation rewrites the file.** Appends are appended and fsynced, but the rare
+* **A log truncation rewrites the file.** This is the file storage only. Appends are appended and fsynced, but the rare
   case of a new leader overwriting entries this node never committed rewrites the log
   whole. Honest at these sizes, wrong at real ones.
 * **One connection per RPC.** Simple and bounded, but a connection pool would cut
   heartbeat overhead considerably.
-* **The state machine is a dictionary.** No expiry, no transactions, no iteration order
-  guarantees beyond insertion.
+* **Writes are not batched.** Each one is its own log entry and its own sync, and the sync
+  blocks the node's event loop while the device works.
+* **Retries are not deduplicated.** A client that times out cannot know whether its write
+  committed. Sending a `SET` again is harmless; an increment would not be.
 
 ## License
 

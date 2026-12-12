@@ -21,13 +21,15 @@ import tempfile
 import unittest
 
 from core.raft import LEADER, RaftNode, Timing
+from core.state_machine import StateMachine
 from core.storage import FileStorage, MemoryStorage
 
 TIMING = Timing(election_min=0.15, election_max=0.30, heartbeat=0.05)
 
 
 class Simulation:
-    def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02), snapshot_threshold: int = 0):
+    def __init__(self, seed: int, n: int = 5, drop: float = 0.0, delay=(0.001, 0.02), snapshot_threshold: int = 0,
+                 storage=lambda i: MemoryStorage()):
         self.rng = random.Random(seed)
         self.seed = seed
         self.now = 0.0
@@ -38,7 +40,7 @@ class Simulation:
         # RaftNode and loads from it, so a test that sees a term, a vote or an entry
         # after a crash is seeing something that was really stored.
         self.snapshot_threshold = snapshot_threshold
-        self.storage = {i: MemoryStorage() for i in self.ids}
+        self.storage = {i: storage(i) for i in self.ids}
         self.nodes = {i: self._build(i, seed) for i in self.ids}
         self.down: set[int] = set()
         self.partition: list[set[int]] | None = None
@@ -52,7 +54,8 @@ class Simulation:
     def _build(self, i: int, seed: int) -> RaftNode:
         return RaftNode(i, [p for p in self.ids if p != i], TIMING, random.Random(seed * 100 + i),
                         on_apply=lambda idx, cmd, i=i: self._record_apply(i, idx, cmd),
-                        storage=self.storage[i], snapshot_threshold=self.snapshot_threshold)
+                        storage=self.storage[i], snapshot_threshold=self.snapshot_threshold,
+                        state_machine=getattr(self.storage[i], "state_machine", StateMachine))
 
     def _record_apply(self, node: int, index: int, command: dict) -> None:
         self.applied[node][index] = command

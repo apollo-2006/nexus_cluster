@@ -29,6 +29,7 @@ class PersistentState:
     snapshot_index: int = 0
     snapshot_term: int = 0
     snapshot: dict[str, Any] | None = None
+    applied: int | None = None  # set by a storage whose state machine is on disk too
 
 
 class Storage(Protocol):
@@ -123,6 +124,10 @@ class FileStorage:
     The log is appended to and fsynced, since that is the common path. A truncation,
     which only happens when a new leader overwrites entries a node never committed,
     rewrites the file: rare enough to be worth the simplicity.
+
+    The first line of the log is {"base": n}, the index before its first entry. The
+    log and the snapshot are two files and a crash can land between writing them, so
+    the log has to say for itself which entries it holds.
     """
 
     def __init__(self, directory: str) -> None:
@@ -131,38 +136,44 @@ class FileStorage:
         self.state_path = os.path.join(self.dir, "state.json")
         self.log_path = os.path.join(self.dir, "log.jsonl")
         self.snapshot_path = os.path.join(self.dir, "snapshot.json")
+        self._count: int | None = None  # entries in the log file, once it has been read
 
     def save_state(self, term: int, voted_for: int | None) -> None:
         _write_atomically(self.state_path, json.dumps({"term": term, "voted_for": voted_for}).encode())
 
     def save_log(self, first_index: int, entries: list[dict[str, Any]], snapshot_index: int) -> None:
         keep = first_index - snapshot_index - 1
-        existing = self._read_log()
-        if keep < len(existing):
+        if self._count is None:
+            self.load()
+        if keep < self._count or not os.path.exists(self.log_path):
             # A conflicting suffix: rewrite what is left, then the new entries.
-            self._rewrite_log(existing[:keep] + entries)
+            self._rewrite_log(self._read_log()[1][:keep] + entries, snapshot_index)
             return
         with open(self.log_path, "ab") as handle:
             for entry in entries:
                 handle.write(json.dumps(entry).encode() + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
+        self._count += len(entries)
 
     def save_snapshot(self, index: int, term: int, snapshot: dict[str, Any],
                       entries: list[dict[str, Any]]) -> None:
         # Snapshot first. If the process dies between the two, the node comes back
-        # with a snapshot and a log that still holds the entries it covers, which
-        # replay handles; the other order would lose them.
+        # with a snapshot and a log that still holds the entries it covers, and
+        # load() drops those; the other order would lose them.
         _write_atomically(self.snapshot_path,
                           json.dumps({"index": index, "term": term, "state": snapshot}).encode())
-        self._rewrite_log(entries)
+        self._rewrite_log(entries, index)
 
-    def _rewrite_log(self, entries: list[dict[str, Any]]) -> None:
-        _write_atomically(self.log_path, b"".join(json.dumps(e).encode() + b"\n" for e in entries))
+    def _rewrite_log(self, entries: list[dict[str, Any]], base: int) -> None:
+        _write_atomically(self.log_path, b"".join(json.dumps(e).encode() + b"\n" for e in [{"base": base}, *entries]))
+        self._count = len(entries)
 
-    def _read_log(self) -> list[dict[str, Any]]:
+    def _read_log(self) -> tuple[int | None, list[dict[str, Any]]]:
+        """The index the log starts after (None in a log that predates the header)
+        and its complete entries."""
         if not os.path.exists(self.log_path):
-            return []
+            return None, []
         entries = []
         with open(self.log_path, "rb") as handle:
             for line in handle:
@@ -175,26 +186,34 @@ class FileStorage:
                     # A crash during an append leaves a partial final line. Every
                     # complete record before it still stands.
                     break
-        return entries
+        if entries and "base" in entries[0]:
+            return entries[0]["base"], entries[1:]
+        return None, entries
 
     def load(self) -> PersistentState:
         state = PersistentState()
         if os.path.exists(self.state_path):
-            try:
-                with open(self.state_path, "rb") as handle:
-                    saved = json.load(handle)
-                state.term = int(saved.get("term", 0))
-                state.voted_for = saved.get("voted_for")
-            except (json.JSONDecodeError, ValueError):
-                pass
+            # Not caught: these files are replaced whole, so one that does not parse
+            # was damaged afterwards. Carrying on from term 0 would forget a vote.
+            with open(self.state_path, "rb") as handle:
+                saved = json.load(handle)
+            state.term = int(saved["term"])
+            state.voted_for = saved["voted_for"]
         if os.path.exists(self.snapshot_path):
-            try:
-                with open(self.snapshot_path, "rb") as handle:
-                    saved = json.load(handle)
-                state.snapshot_index = int(saved["index"])
-                state.snapshot_term = int(saved["term"])
-                state.snapshot = saved["state"]
-            except (json.JSONDecodeError, KeyError, ValueError):
-                pass
-        state.entries = self._read_log()
+            with open(self.snapshot_path, "rb") as handle:
+                saved = json.load(handle)
+            state.snapshot_index = int(saved["index"])
+            state.snapshot_term = int(saved["term"])
+            state.snapshot = saved["state"]
+        base, entries = self._read_log()
+        if base is None:
+            base = state.snapshot_index
+        if base > state.snapshot_index:
+            raise RuntimeError(f"{self.log_path} starts after index {base}, past the snapshot at {state.snapshot_index}")
+        state.entries = entries[state.snapshot_index - base:]
+        self._count = len(state.entries)
+        if os.path.exists(self.log_path):
+            # A torn last line would swallow the next append, and entries from before
+            # the snapshot would be counted as if they came after it.
+            self._rewrite_log(state.entries, state.snapshot_index)
         return state
