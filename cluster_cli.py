@@ -2,8 +2,10 @@
 Run a node, or talk to a running cluster.
 
     python cluster_cli.py node 1          # start node 1 (1 through 5), one process each
+    python cluster_cli.py node 1 --engine nexus   # on nexus_db rather than plain files
     python cluster_cli.py set color blue  # write through whichever node is leader
     python cluster_cli.py get color
+    python cluster_cli.py scan a m        # keys from a up to but not including m
     python cluster_cli.py status          # every node's view of the cluster
 
 `python cluster_cli.py 1` still starts node 1.
@@ -40,7 +42,7 @@ async def client_command(command: dict) -> None:
             node = next((n for n in CLUSTER if n not in tried), node)
             continue
         if reply.get("ok"):
-            print(reply.get("value") if command["op"] == "GET" else f"committed at index {reply['index']} by node {node}")
+            print(reply.get("value") if command["op"] in ("GET", "SCAN") else f"committed at index {reply['index']} by node {node}")
             return
         if reply.get("leader"):
             node = reply["leader"]
@@ -67,6 +69,15 @@ def main(argv: list[str]) -> None:
     if argv[0].isdigit():
         argv = ["node", argv[0]]
 
+    engine = "files"
+    if "--engine" in argv:
+        at = argv.index("--engine")
+        engine = argv[at + 1] if at + 1 < len(argv) else ""
+        if engine not in ("files", "nexus"):
+            print("error: --engine is files or nexus")
+            sys.exit(1)
+        argv = argv[:at] + argv[at + 2:]
+
     cmd = argv[0]
     if cmd == "node" and len(argv) == 2:
         # Validate before booting. A non-integer or an id outside the topology used
@@ -80,7 +91,7 @@ def main(argv: list[str]) -> None:
             print(f"error: node id {node_id} is not in the cluster topology {sorted(CLUSTER)}")
             sys.exit(1)
         try:
-            asyncio.run(RaftServer(node_id, CLUSTER).run())
+            asyncio.run(RaftServer(node_id, CLUSTER, engine=engine).run())
         except KeyboardInterrupt:
             print(f"\n--- node {node_id} shutting down ---")
     elif cmd == "set" and len(argv) == 3:
@@ -89,6 +100,8 @@ def main(argv: list[str]) -> None:
         asyncio.run(client_command({"op": "DEL", "key": argv[1]}))
     elif cmd == "get" and len(argv) == 2:
         asyncio.run(client_command({"op": "GET", "key": argv[1]}))
+    elif cmd == "scan" and len(argv) in (2, 3):
+        asyncio.run(client_command({"op": "SCAN", "start": argv[1], "end": argv[2] if len(argv) == 3 else ""}))
     elif cmd == "status" and len(argv) == 1:
         asyncio.run(status())
     else:

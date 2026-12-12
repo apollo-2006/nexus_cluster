@@ -50,6 +50,8 @@ class RaftNode:
     # the browser demo wants; the server uses FileStorage and the tests
     # MemoryStorage, so a recovered node really does come back with what it stored.
     storage: Storage = field(default_factory=NullStorage)
+    # Builds the store the log drives, empty or as the disk has it.
+    state_machine: Callable[[], StateMachine] = StateMachine
 
     # Persistent state: on stable storage before this node answers the RPC that
     # changed it. restart() keeps it and discards everything else.
@@ -152,15 +154,17 @@ class RaftNode:
         self.log = [LogEntry(e["term"], e["command"]) for e in saved.entries]
         self.state = FOLLOWER
         self.leader_id = None
-        self.kv = StateMachine()
+        self.kv = self.state_machine()
         self.snapshot_index, self.snapshot_term = saved.snapshot_index, saved.snapshot_term
         if saved.snapshot is not None:
             # The snapshot is the applied prefix of the log, so recovery starts from
             # it rather than from nothing: those commands are not in the log to
             # replay any more.
             self.kv.restore(saved.snapshot)
-        self.commit_index = self.snapshot_index
-        self.last_applied = self.snapshot_index
+        # A store that is on disk has already applied further than the snapshot, and
+        # only committed entries are ever applied.
+        self.last_applied = self.snapshot_index if saved.applied is None else saved.applied
+        self.commit_index = self.last_applied
         self.reset_election_timer(now)
 
     def restart(self, now: float) -> None:
@@ -171,7 +175,7 @@ class RaftNode:
         self.last_applied = 0
         self.votes = set()
         self.next_index, self.match_index = {}, {}
-        self.kv = StateMachine()  # rebuilt by re-applying the log as commits are learned
+        self.kv = self.state_machine()  # rebuilt by re-applying the log as commits are learned
         self.reset_election_timer(now)
 
     def _become_follower(self, term: int, now: float | None = None) -> None:
@@ -373,10 +377,14 @@ class RaftNode:
         """
         if self.last_applied <= self.snapshot_index:
             return False
+        self._flush()
         keep_from = self.last_applied - self.snapshot_index
         self.snapshot_term = self.term_at(self.last_applied)
         self.snapshot_index = self.last_applied
         self.log = self.log[keep_from:]
+        if self.kv.durable:
+            self.storage.trim(self.snapshot_index, self.snapshot_term)
+            return True
         self.storage.save_snapshot(self.snapshot_index, self.snapshot_term, self.kv.snapshot(),
                                    [{"term": e.term, "command": e.command} for e in self.log])
         self._log_dirty_from = None
@@ -441,12 +449,15 @@ class RaftNode:
                 break
 
     def _apply_committed(self) -> None:
+        # The log goes down before its effects do. A store that is on disk would
+        # otherwise be able to hold the effect of an entry the log has lost.
+        self._flush()
         while self.last_applied < self.commit_index:
             entry = self.entry_at(self.last_applied + 1)
             if entry is None:
                 break  # waiting on a snapshot that covers this index
             self.last_applied += 1
-            self.kv.apply(entry.command)
+            self.kv.apply(entry.command, self.last_applied)
             if self.on_apply:
                 self.on_apply(self.last_applied, entry.command)
         if self.snapshot_threshold and self.last_applied - self.snapshot_index >= self.snapshot_threshold:
@@ -503,6 +514,13 @@ class RaftNode:
         self._pending_reads.pop(read_id, None)
 
     # ------------------------------------------------------------------- client
+
+    def replicate(self, now: float) -> list[Message]:
+        """Send what is new to every peer now, instead of at the next heartbeat."""
+        if self.state != LEADER:
+            return []
+        self.next_heartbeat = now + self.timing.heartbeat
+        return [self._append_entries_for(peer) for peer in self.peers]
 
     def propose(self, command: dict[str, Any]) -> int | None:
         """Append a client command. Returns its log index, or None if not leader."""
