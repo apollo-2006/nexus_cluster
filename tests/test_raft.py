@@ -19,8 +19,10 @@ import random
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
-from core.raft import LEADER, RaftNode, Timing
+from core.raft import LEADER, LogEntry, RaftNode, Timing
+from core.raft_rpc import RaftRPC
 from core.state_machine import StateMachine
 from core.storage import FileStorage, MemoryStorage
 
@@ -247,7 +249,6 @@ class TestRulesDirectly(unittest.TestCase):
         # Figure 8: entry 1 from term 2 sits on a majority, but the leader is in term
         # 4. Committing it by count is unsafe; a node with a term-3 entry at index 1
         # could still win an election and overwrite it.
-        from core.raft import LogEntry
         leader = RaftNode(1, [2, 3, 4, 5], TIMING)
         leader.current_term = 4
         leader.state = LEADER
@@ -269,6 +270,21 @@ class TestRulesDirectly(unittest.TestCase):
         self.assertEqual(follower.handle_request(newer, 0.0)["match_index"], 3)
         follower.handle_request(older, 0.0)  # arrives late
         self.assertEqual(len(follower.log), 3)
+
+    def test_a_snapshot_is_acknowledged_only_as_far_as_it_goes(self):
+        # Entries 3 and 4 are left over from a leader that lost. They follow on from
+        # the snapshot, so the follower keeps them, but the new leader holds something
+        # else at 4 and would commit that on the strength of this answer.
+        for already_there in (False, True):
+            with self.subTest(already_there=already_there):
+                follower = RaftNode(2, [1, 3], TIMING, current_term=3)
+                follower.log = [LogEntry(1, {"op": "NOOP"})] * 2 + [LogEntry(2, {"op": "NOOP"})] * 2
+                install = RaftRPC.install_snapshot(3, 1, 2, 1, {"kv": {}})
+                if already_there:
+                    follower.handle_request(install, 0.0)
+                answer = follower.handle_request(install, 0.0)
+                self.assertEqual(follower.last_log_index(), 4)
+                self.assertEqual(answer["match_index"], 2)
 
 
 class TestPersistence(unittest.TestCase):
@@ -372,6 +388,58 @@ class TestSnapshots(unittest.TestCase):
         caught_up = sim.nodes[follower.node_id]
         self.assertGreater(caught_up.snapshot_index, 0, "was not sent a snapshot")
         self.assertEqual(caught_up.kv.kv_store, sim.leader().kv.kv_store)
+
+    def compacted_leader(self):
+        """Leads nodes 2 and 3 with ten entries, all of them compacted away."""
+        leader = RaftNode(1, [2, 3], TIMING, random.Random(1), current_term=1)
+        leader.log = [LogEntry(1, {"op": "SET", "key": f"k{i}", "value": i}) for i in range(10)]
+        leader.commit_index = 10
+        leader._apply_committed()
+        leader.compact()
+        leader._start_election(0.0)
+        leader._become_leader(0.0)
+        return leader
+
+    def test_a_node_that_is_down_is_not_sent_the_store_with_every_write(self):
+        leader = self.compacted_leader()
+        leader.next_index[3] = 1  # far behind, and not answering
+        with mock.patch.object(leader.kv, "snapshot", side_effect=AssertionError("copied the store")):
+            for i in range(5):
+                leader.propose({"op": "SET", "key": "x", "value": i})
+                kinds = [m["rpc_type"] for m in leader.replicate(0.0)]
+                self.assertEqual(kinds, ["AppendEntries", "AppendEntries"])
+
+    def test_a_node_that_is_behind_is_sent_one_snapshot_at_a_time(self):
+        leader, behind = self.compacted_leader(), RaftNode(3, [1, 2], TIMING, random.Random(3))
+
+        def rejected(now):
+            request = next(m for m in leader.replicate(now) if m["to"] == 3)
+            return leader.handle_response(behind.handle_request(request, now), now)
+
+        (snapshot,) = rejected(0.0)
+        self.assertEqual(snapshot["rpc_type"], "InstallSnapshot")
+        self.assertEqual(rejected(0.01), [])  # that one is still on its way
+        (again,) = rejected(TIMING.election_min)  # or was lost
+        self.assertEqual(again["rpc_type"], "InstallSnapshot")
+
+        now = TIMING.election_min
+        leader.handle_response(behind.handle_request(again, now), now)
+        self.assertEqual(rejected(now), [])
+        self.assertEqual(leader.match_index[3], leader.last_log_index())
+
+    def test_a_message_rejected_twice_backs_up_once(self):
+        # A write and a heartbeat can both be in flight to a node whose log conflicts.
+        # Backing up for each would walk past the entry the two logs agree on.
+        leader, follower = self.compacted_leader(), RaftNode(3, [1, 2], TIMING, current_term=1)
+        leader.propose({"op": "NOOP"})
+        follower.log = [LogEntry(1, {"op": "SET", "key": f"k{i}", "value": i}) for i in range(10)]
+        follower.log += [LogEntry(1, {"op": "stale"})] * 2
+        leader.next_index[3] = 12
+        answers = [follower.handle_request(m, 0.0) for _ in range(2) for m in leader.replicate(0.0) if m["to"] == 3]
+        self.assertEqual([a["success"] for a in answers], [False, False])
+        for answer in answers:
+            leader.handle_response(answer, 0.0)
+        self.assertEqual(leader.next_index[3], 11)
 
     def test_a_delayed_snapshot_does_not_move_a_node_backwards(self):
         node = RaftNode(1, [2, 3], TIMING, random.Random(1))

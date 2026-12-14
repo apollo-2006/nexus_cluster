@@ -81,6 +81,11 @@ one decision is what lets the same file run in three places:
   committed.
 * **Sending.** A write goes out to every peer as soon as the leader has it on disk rather
   than with the next heartbeat, and the client is answered the moment a majority has it.
+* **Who gets a snapshot.** Only a node that has just rejected an append from the start of
+  the leader's log, and one copy at a time. A node that is down rejects nothing, so it costs
+  a small message per write and not a copy of the store. The node acknowledges the snapshot
+  and nothing it already held past it: those entries may be left over from a leader that
+  lost, and counting them would commit something no majority has.
 * **Transport.** Messages are length-prefixed JSON over TCP, and every RPC is bounded by a
   timeout: a partitioned peer neither accepts nor refuses, and an unbounded wait on it
   would stall the timer meant to detect it.
@@ -181,9 +186,9 @@ finished before it began.
 python -m tests.kill --engine nexus --seconds 40 --seed 11
 ```
 
-Six runs of 40 seconds, three on each engine, all five nodes sharing one NVMe drive: 379
-kills and 71,067 acknowledged writes, none lost and no stale read. A write takes about 9 ms
-at the median and 17 ms at p99 while this is going on. The harness works in the temporary
+Six runs of 40 seconds, three on each engine, all five nodes sharing one NVMe drive: 338
+kills and 72,195 acknowledged writes, none lost and no stale read. A write takes about 9 ms
+at the median while this is going on, and between 14 and 37 ms at p99 depending on the run. The harness works in the temporary
 directory, so set `TMPDIR` to a real disk if yours is in memory.
 
 It was written after reading the server turned up bugs that 25 passing tests had nothing
@@ -192,10 +197,13 @@ came back to 0 of 151 keys and stayed there. An entry appended after a torn one 
 the next restart, acknowledged or not. A crash between writing a snapshot and trimming the
 log counted the same entries twice. Each of the three has a test, and as with the safety
 rules, each fix was taken out again to see its test fail. The socket also opened before the
-vote had been read back, a window too short for any of this to hit; it opens after now.
+vote had been read back, a window too short for any of this to hit. The address is claimed
+first now, so a node started twice stops before it touches any files, and nothing is
+answered until the vote has been read.
 
-`kill -9` leaves the page cache alone, so none of this shows what a power cut would do. The
-order of the syncs is argued for in the comments, not tested.
+`kill -9` leaves the page cache alone, so none of this shows what a power cut would do.
+nexus_db simulates one in its own tests, by cutting its logs back to their last sync. For
+the file storage the order of the syncs is argued for in the comments, not tested.
 
 ## Layout
 
