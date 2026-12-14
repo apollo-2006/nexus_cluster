@@ -8,6 +8,7 @@ import asyncio
 import os
 import random
 import shutil
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -142,6 +143,13 @@ class TestNexusStorage(InTempDir):
         with self.assertRaises(RuntimeError):
             self.after_a_kill().load()
 
+    def test_a_second_process_cannot_open_the_database(self):
+        storage = self.open()
+        storage.save_state(4, 2)
+        with self.assertRaisesRegex(nexus.NexusError, "already open"):
+            self.open()
+        self.assertEqual(storage.load().term, 4)
+
     def test_safety_holds_with_every_node_on_the_engine(self):
         for seed in range(6):
             with self.subTest(seed=seed):
@@ -182,6 +190,18 @@ class TestFailingDisk(InTempDir):
         with mock.patch("core.node.os._exit", side_effect=Stopped) as stopped, self.assertRaises(Stopped):
             asyncio.run(scenario())
         stopped.assert_called_once_with(1)
+
+
+class TestStartingTwice(InTempDir):
+    def test_the_second_process_leaves_the_first_ones_files_alone(self):
+        async def scenario():
+            with socket.create_server(("127.0.0.1", 0)) as first:
+                second = RaftServer(1, {1: first.getsockname()}, data_dir=self.dir)
+                second.raft.storage.load = mock.Mock(side_effect=AssertionError("read the first one's files"))
+                with self.assertRaises(OSError):
+                    await second.run()
+
+        asyncio.run(scenario())
 
 
 class TestRealProcesses(unittest.TestCase):

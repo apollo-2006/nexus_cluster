@@ -87,13 +87,16 @@ class RaftServer:
             print(f"[node {self.node_id}] term {r.current_term}: {r.state}{leader}")
 
     async def run(self) -> None:
-        # Before the socket opens: a request answered from term 0 could hand out a
-        # vote this node has already given.
+        # The address is claimed first, so starting a node twice fails here and not
+        # after the second one has been through the first one's files. Nothing is
+        # answered until they have been read: a request answered from term 0 could
+        # hand out a vote this node has already given.
+        await self.transport.bind(self._handle)
         self.raft.load(self._now())
         print(f"[node {self.node_id}] recovered from {self.data_dir}: term {self.raft.current_term}, "
               f"voted for {self.raft.voted_for}, {len(self.raft.log)} log entries, "
               f"applied through {self.raft.last_applied}")
-        await self.transport.start_listening(self._handle)
+        await self.transport.start_listening()
         host, port = self.addresses[self.node_id]
         print(f"[node {self.node_id}] listening on {host}:{port}")
         while True:

@@ -38,8 +38,8 @@ class TCPTransport:
         self.port = port
         self.server: Optional[asyncio.base_events.Server] = None
 
-    async def start_listening(self, rpc_handler: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]):
-        """Boots the asynchronous TCP server to listen for incoming Raft RPCs."""
+    async def bind(self, rpc_handler: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]):
+        """Claims the address without accepting anything. Raises OSError if it is taken."""
 
         async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             try:
@@ -57,7 +57,11 @@ class TCPTransport:
                 except OSError:
                     pass
 
-        self.server = await asyncio.start_server(handle_client, self.host, self.port)
+        self.server = await asyncio.start_server(handle_client, self.host, self.port, start_serving=False)
+
+    async def start_listening(self) -> None:
+        """Begins to answer on the bound address."""
+        await self.server.start_serving()
 
     async def close(self) -> None:
         if self.server is not None:

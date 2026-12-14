@@ -75,6 +75,8 @@ class RaftNode:
     votes: set[int] = field(default_factory=set)
     next_index: dict[int, int] = field(default_factory=dict)
     match_index: dict[int, int] = field(default_factory=dict)
+    # Peers with a snapshot on its way to them, and when to give up on it.
+    snapshot_deadline: dict[int, float] = field(default_factory=dict)
     election_deadline: float = 0.0
     next_heartbeat: float = 0.0
     kv: StateMachine = field(default_factory=StateMachine)
@@ -235,6 +237,7 @@ class RaftNode:
         self._pending_reads = {}
         self.next_index = {p: self.last_log_index() + 1 for p in self.peers}
         self.match_index = {p: 0 for p in self.peers}
+        self.snapshot_deadline = {}
         # A no-op entry in the new term (section 8 of the paper). A leader may only
         # commit by counting replicas of an entry from its own term, so without one
         # the entries it inherited stay uncommitted until some client writes.
@@ -244,17 +247,28 @@ class RaftNode:
         self.next_heartbeat = now  # assert leadership on the very next tick
 
     def _append_entries_for(self, peer: int) -> Message:
-        prev = self.next_index[peer] - 1
-        if prev < self.snapshot_index:
-            # The entries this peer is missing were compacted away. The state they
-            # produced is all that is left, so send that instead.
-            request = RaftRPC.install_snapshot(self.current_term, self.node_id, self.snapshot_index,
-                                               self.snapshot_term, self.kv.snapshot())
-            return {**request, "to": peer}
+        # Never from before the snapshot, whose entries are gone. A peer that needs
+        # those rejects this, and the rejection is what earns it the snapshot. One
+        # that is down rejects nothing, so it costs a small message and not a copy of
+        # the whole store every time there is something to send.
+        prev = max(self.next_index[peer] - 1, self.snapshot_index)
         entries = [{"term": e.term, "command": e.command} for e in self.log[prev - self.snapshot_index:]]
         request = RaftRPC.append_entries(self.current_term, self.node_id, prev, self.term_at(prev),
                                          entries, self.commit_index, self._read_round)
         return {**request, "to": peer}
+
+    def _install_snapshot_for(self, peer: int, now: float) -> list[Message]:
+        """The state itself, for a peer whose missing entries were compacted away.
+
+        One at a time: the whole store is in it, and every message the peer rejects
+        while it is on its way would otherwise ask for another.
+        """
+        if now < self.snapshot_deadline.get(peer, now):
+            return []
+        self.snapshot_deadline[peer] = now + self.timing.election_min
+        request = RaftRPC.install_snapshot(self.current_term, self.node_id, self.snapshot_index,
+                                           self.snapshot_term, self.kv.snapshot())
+        return [{**request, "to": peer}]
 
     # ----------------------------------------------------------------- requests
 
@@ -349,7 +363,7 @@ class RaftNode:
         if last_index <= self.snapshot_index:
             # Already at least this far along; a delayed snapshot must not move this
             # node backwards.
-            return RaftRPC.install_snapshot_response(self.current_term, self.node_id, self.last_log_index())
+            return RaftRPC.install_snapshot_response(self.current_term, self.node_id, self.snapshot_index)
 
         # Keep the tail of the log if it continues from the snapshot, since those
         # entries are newer than it. Otherwise the log is entirely superseded.
@@ -365,7 +379,11 @@ class RaftNode:
         self.storage.save_snapshot(last_index, last_term, msg["state"],
                                    [{"term": e.term, "command": e.command} for e in self.log])
         self._log_dirty_from = None
-        return RaftRPC.install_snapshot_response(self.current_term, self.node_id, self.last_log_index())
+        # The snapshot and no further. Entries kept after it may be left over from a
+        # leader that lost, and this one has not compared them with its own. It counts
+        # what is reported here as stored, so claiming them could commit an entry that
+        # no majority holds.
+        return RaftRPC.install_snapshot_response(self.current_term, self.node_id, last_index)
 
     def compact(self) -> bool:
         """Replace the applied prefix of the log with a snapshot of the state.
@@ -410,6 +428,7 @@ class RaftNode:
 
         if msg["rpc_type"] == "InstallSnapshotResponse" and self.state == LEADER:
             peer = msg["from"]
+            self.snapshot_deadline.pop(peer, None)
             self.match_index[peer] = max(self.match_index[peer], msg["match_index"])
             self.next_index[peer] = self.match_index[peer] + 1
             self._advance_commit()
@@ -428,10 +447,12 @@ class RaftNode:
                 self.next_index[peer] = self.match_index[peer] + 1
                 self._advance_commit()
                 return []
-            # Back up and retry now rather than waiting a heartbeat.
-            self.next_index[peer] = max(1, min(self.next_index[peer] - 1, msg.get("conflict_index") or 1))
-            # Below the snapshot there is nothing left to send one entry at a time,
-            # and _append_entries_for turns into an InstallSnapshot.
+            # Back up and retry now rather than waiting a heartbeat. The hint is always
+            # before what the peer rejected, so following it and nothing more makes
+            # progress, and several rejections of the same message count once.
+            self.next_index[peer] = max(1, min(self.next_index[peer], msg.get("conflict_index") or 1))
+            if self.next_index[peer] <= self.snapshot_index:
+                return self._install_snapshot_for(peer, now)
             return [self._append_entries_for(peer)]
         return []
 
