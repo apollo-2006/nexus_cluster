@@ -11,7 +11,7 @@ import asyncio
 import os
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from core.raft import LEADER, RaftNode, Timing
+from core.raft import LEADER, REQUESTS, RaftNode, Timing
 from core.state_machine import StateMachine
 from core.storage import FileStorage
 from network.tcp_transport import TCPTransport
@@ -118,7 +118,7 @@ class RaftServer:
 
     async def _handle(self, request: Dict[str, Any]) -> Dict[str, Any]:
         kind = request.get("rpc_type")
-        if kind in ("RequestVote", "AppendEntries", "InstallSnapshot"):
+        if kind in REQUESTS:
             return self._raft(self.raft.handle_request, request, self._now())
         if kind == "ClientCommand":
             return await self._client_command(request)

@@ -21,7 +21,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from core.raft import LEADER, LogEntry, RaftNode, Timing
+from core.raft import FOLLOWER, LEADER, PRE_CANDIDATE, LogEntry, RaftNode, Timing
 from core.raft_rpc import RaftRPC
 from core.state_machine import StateMachine
 from core.storage import FileStorage, MemoryStorage
@@ -191,6 +191,40 @@ class TestElection(unittest.TestCase):
         sim.run(1.0)
         self.assertEqual(sim.nodes[leader.node_id].commit_index, before)
 
+    def test_a_node_cut_off_alone_rejoins_without_deposing_the_leader(self):
+        # Before pre-vote this failed on every seed: the lone node raised its term on
+        # every timeout, came back about 13 terms ahead, and the leader stepped down
+        # the moment it heard from it.
+        for seed in range(1, 21):
+            with self.subTest(seed=seed):
+                sim = Simulation(seed=seed)
+                sim.run(2.0)
+                leader = sim.leader()
+                term = leader.current_term
+                loner = next(i for i in sim.ids if i != leader.node_id)
+                sim.partition = [{loner}, set(sim.ids) - {loner}]
+                sim.run(3.0)
+                self.assertEqual(sim.nodes[loner].current_term, term)
+                sim.partition = None
+                sim.run(2.0)
+                self.assertIs(sim.leader(), leader)
+                self.assertEqual(leader.current_term, term)
+                self.assertEqual(sim.nodes[loner].leader_id, leader.node_id)
+
+    def test_a_crashed_leader_is_still_replaced_promptly(self):
+        # Pre-vote adds a round trip and a node with a leader turns it down, so a
+        # real failure must still get through: within two election timeouts.
+        for seed in range(1, 21):
+            with self.subTest(seed=seed):
+                sim = Simulation(seed=seed)
+                sim.run(2.0)
+                old = sim.leader()
+                sim.crash(old.node_id)
+                sim.run(2 * TIMING.election_max)
+                new = sim.leader()
+                self.assertIsNotNone(new)
+                self.assertNotEqual(new.node_id, old.node_id)
+
 
 class TestReplication(unittest.TestCase):
     def propose_all(self, sim, commands):
@@ -285,6 +319,54 @@ class TestRulesDirectly(unittest.TestCase):
                 answer = follower.handle_request(install, 0.0)
                 self.assertEqual(follower.last_log_index(), 4)
                 self.assertEqual(answer["match_index"], 2)
+
+    def test_a_pre_vote_moves_no_term_and_casts_no_vote(self):
+        storage = MemoryStorage()
+        voter = RaftNode(2, [1, 3], TIMING, storage=storage, current_term=3)
+        answer = voter.handle_request(RaftRPC.pre_vote(4, 1, 0, 0), 10.0)
+        self.assertTrue(answer["vote_granted"])
+        self.assertEqual((voter.current_term, voter.voted_for), (3, None))
+        self.assertEqual(storage.load().term, 0)  # nothing was written for it
+        # And the real vote in term 4 is still free for whoever asks first.
+        vote = voter.handle_request(RaftRPC.request_vote(4, 3, 0, 0), 10.0)
+        self.assertTrue(vote["vote_granted"])
+
+    def test_a_node_with_a_leader_turns_a_pre_vote_down(self):
+        voter = RaftNode(2, [1, 3], TIMING, current_term=3)
+        heartbeat = RaftRPC.append_entries(3, 1, 0, 0, [], 0)
+        voter.handle_request(heartbeat, 10.0)
+        ask = RaftRPC.pre_vote(4, 3, 0, 0)
+        self.assertFalse(voter.handle_request(ask, 10.0 + TIMING.election_min / 2)["vote_granted"])
+        self.assertTrue(voter.handle_request(ask, 10.0 + TIMING.election_min)["vote_granted"])
+
+    def test_a_pre_vote_is_refused_to_a_log_that_is_behind(self):
+        voter = RaftNode(2, [1, 3], TIMING, current_term=3)
+        voter.log = [LogEntry(3, {"op": "NOOP"})]
+        self.assertFalse(voter.handle_request(RaftRPC.pre_vote(4, 1, 1, 2), 10.0)["vote_granted"])
+        self.assertTrue(voter.handle_request(RaftRPC.pre_vote(4, 1, 1, 3), 10.0)["vote_granted"])
+
+    def test_only_a_majority_of_pre_votes_starts_an_election(self):
+        node = RaftNode(1, [2, 3, 4, 5], TIMING, current_term=3)
+        node.start(0.0)
+        asks = node.tick(TIMING.election_max)
+        self.assertEqual((node.state, node.current_term), (PRE_CANDIDATE, 3))
+        self.assertEqual({m["term"] for m in asks}, {4})
+        yes = lambda frm, for_term=4: RaftRPC.pre_vote_response(3, True, frm, for_term)
+        self.assertEqual(node.handle_response(yes(2), 1.0), [])
+        # A late yes from an earlier round, or the same yes twice, does not count.
+        self.assertEqual(node.handle_response(yes(3, for_term=3), 1.0), [])
+        self.assertEqual(node.handle_response(yes(2), 1.0), [])
+        self.assertEqual(node.current_term, 3)
+        votes = node.handle_response(yes(4), 1.0)
+        self.assertEqual((node.current_term, node.voted_for), (4, 1))
+        self.assertEqual({(m["rpc_type"], m["term"]) for m in votes}, {("RequestVote", 4)})
+
+    def test_a_pre_vote_refusal_from_a_later_term_is_learned(self):
+        node = RaftNode(1, [2, 3], TIMING, current_term=3)
+        node.start(0.0)
+        node.tick(TIMING.election_max)
+        node.handle_response(RaftRPC.pre_vote_response(7, False, 2, 4), 1.0)
+        self.assertEqual((node.state, node.current_term), (FOLLOWER, 7))
 
 
 class TestPersistence(unittest.TestCase):

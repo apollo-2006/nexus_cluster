@@ -21,9 +21,13 @@ from core.raft_rpc import RaftRPC
 from core.state_machine import StateMachine
 from core.storage import NullStorage, Storage
 
-FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
+FOLLOWER, PRE_CANDIDATE, CANDIDATE, LEADER = "follower", "pre-candidate", "candidate", "leader"
 
 Message = dict[str, Any]
+
+# Every request handle_request answers. Drivers route on this rather than a list
+# of their own, so a new RPC cannot reach the tests and get lost on the network.
+REQUESTS = ("PreVote", "RequestVote", "AppendEntries", "InstallSnapshot")
 
 
 @dataclass
@@ -78,6 +82,10 @@ class RaftNode:
     # Peers with a snapshot on its way to them, and when to give up on it.
     snapshot_deadline: dict[int, float] = field(default_factory=dict)
     election_deadline: float = 0.0
+    # When a leader of the current term was last heard from. A node that heard one
+    # less than election_min ago turns pre-votes down: as far as it knows the
+    # leader is fine, and whoever is asking is the one that has lost touch.
+    last_leader_contact: float = float("-inf")
     next_heartbeat: float = 0.0
     kv: StateMachine = field(default_factory=StateMachine)
 
@@ -156,6 +164,7 @@ class RaftNode:
         self.log = [LogEntry(e["term"], e["command"]) for e in saved.entries]
         self.state = FOLLOWER
         self.leader_id = None
+        self.last_leader_contact = float("-inf")
         self.kv = self.state_machine()
         self.snapshot_index, self.snapshot_term = saved.snapshot_index, saved.snapshot_term
         if saved.snapshot is not None:
@@ -173,6 +182,7 @@ class RaftNode:
         """Crash and come back: keep term, vote and log; lose everything volatile."""
         self.state = FOLLOWER
         self.leader_id = None
+        self.last_leader_contact = float("-inf")
         self.commit_index = 0
         self.last_applied = 0
         self.votes = set()
@@ -204,13 +214,40 @@ class RaftNode:
             return []
 
         if now >= self.election_deadline:
-            requests = self._start_election(now)
-            # The term and the vote for itself are on disk before the first
-            # RequestVote goes out, or a crash could let this node vote again in
-            # the same term for somebody else.
+            requests = self._start_pre_vote(now)
+            # Only a one-node cluster gets past the pre-vote here. For that one, the
+            # term and the vote for itself are on disk before anything goes out, or a
+            # crash could let it vote again in the same term for somebody else.
             self._flush()
             return requests
         return []
+
+    def _start_pre_vote(self, now: float) -> list[Message]:
+        """Ask whether an election would be won before standing in one.
+
+        Without this, a node cut off from the rest times out again and again, and
+        each time it raises its term. When it comes back that term is higher than
+        everyone else's, and the first message it sends makes a healthy leader step
+        down for an election it had no reason to lose. A pre-vote changes no term
+        and no vote anywhere, so the node only moves on once a majority would
+        actually vote for it, and a lone node never gets past this step.
+        """
+        self.state = PRE_CANDIDATE
+        self.votes = {self.node_id}
+        self.leader_id = None
+        self.reset_election_timer(now)
+        if len(self.votes) >= self.majority:  # a one-node cluster
+            return self._start_election(now)
+        request = RaftRPC.pre_vote(self.current_term + 1, self.node_id,
+                                   self.last_log_index(), self.term_at(self.last_log_index()))
+        return [{**request, "to": peer} for peer in self.peers]
+
+    def _log_is_current(self, msg: Message) -> bool:
+        # Only vote for a candidate whose log is at least as up to date as ours: a
+        # later last term wins, and on a tie the longer log does. This is what
+        # guarantees an elected leader already holds every committed entry.
+        my_last = self.last_log_index()
+        return (msg["last_log_term"], msg["last_log_index"]) >= (self.term_at(my_last), my_last)
 
     def _start_election(self, now: float) -> list[Message]:
         self.state = CANDIDATE
@@ -273,21 +310,25 @@ class RaftNode:
     # ----------------------------------------------------------------- requests
 
     def handle_request(self, msg: Message, now: float) -> Message:
-        """Answer a RequestVote or AppendEntries. Returns the response."""
-        if msg["term"] > self.current_term:
+        """Answer any request in REQUESTS. Returns the response."""
+        if msg["term"] > self.current_term and msg["rpc_type"] != "PreVote":
             # A leader or candidate stepping down restarts its timer; its old deadline
             # has usually passed and would start a pointless election on the next
             # tick. A follower only restarts it for a granted vote or a valid leader.
+            # A pre-vote is left out: its term is one nobody has stood for yet, and
+            # adopting it would be the very disruption pre-vote is there to stop.
             self._become_follower(msg["term"], now if self.state != FOLLOWER else None)
 
-        if msg["rpc_type"] == "RequestVote":
+        if msg["rpc_type"] == "PreVote":
+            response = self._handle_pre_vote(msg, now)
+        elif msg["rpc_type"] == "RequestVote":
             response = self._handle_request_vote(msg, now)
         elif msg["rpc_type"] == "AppendEntries":
             response = self._handle_append_entries(msg, now)
         elif msg["rpc_type"] == "InstallSnapshot":
             response = self._handle_install_snapshot(msg, now)
         else:
-            raise ValueError(f"unknown request {msg['rpc_type']!r}")
+            raise ValueError(f"unknown request {msg['rpc_type']!r}")  # not in REQUESTS
 
         # Figure 2 is specific about the order: persistent state reaches storage
         # before the reply that depends on it. A vote or an acknowledged entry that
@@ -295,15 +336,20 @@ class RaftNode:
         self._flush()
         return response
 
+    def _handle_pre_vote(self, msg: Message, now: float) -> Message:
+        # The same test as a real vote, minus the one-vote-per-term rule (nothing is
+        # being cast) plus one more: a node that has a leader says no. Without that,
+        # a node coming back with a log that is still current would win the
+        # pre-vote and depose a leader that did nothing wrong.
+        has_leader = self.state == LEADER or now - self.last_leader_contact < self.timing.election_min
+        granted = msg["term"] > self.current_term and not has_leader and self._log_is_current(msg)
+        # Nothing to flush: no term, vote or timer has moved.
+        return RaftRPC.pre_vote_response(self.current_term, granted, self.node_id, msg["term"])
+
     def _handle_request_vote(self, msg: Message, now: float) -> Message:
         granted = False
         if msg["term"] == self.current_term and self.voted_for in (None, msg["candidate_id"]):
-            # Only vote for a candidate whose log is at least as up to date as ours:
-            # a later last term wins, and on a tie the longer log does. This is what
-            # guarantees an elected leader already holds every committed entry.
-            my_last = self.last_log_index()
-            up_to_date = (msg["last_log_term"], msg["last_log_index"]) >= (self.term_at(my_last), my_last)
-            if up_to_date:
+            if self._log_is_current(msg):
                 granted = True
                 self.voted_for = msg["candidate_id"]
                 self._mark_state_dirty()
@@ -319,6 +365,7 @@ class RaftNode:
         # A current leader exists. Candidates concede; everyone restarts the timer.
         self._become_follower(msg["term"], now)
         self.leader_id = msg["leader_id"]
+        self.last_leader_contact = now
 
         prev = msg["prev_log_index"]
         if prev < self.snapshot_index:
@@ -358,6 +405,7 @@ class RaftNode:
 
         self._become_follower(msg["term"], now)
         self.leader_id = msg["leader_id"]
+        self.last_leader_contact = now
 
         last_index, last_term = msg["last_included_index"], msg["last_included_term"]
         if last_index <= self.snapshot_index:
@@ -412,6 +460,8 @@ class RaftNode:
 
     def handle_response(self, msg: Message, now: float) -> list[Message]:
         """Take in a response. May return follow-up requests (a quicker retry)."""
+        if msg["rpc_type"] == "PreVoteResponse":
+            return self._handle_pre_vote_response(msg, now)
         if msg["term"] > self.current_term:
             self._become_follower(msg["term"], now)
             self._flush()
@@ -455,6 +505,23 @@ class RaftNode:
                 return self._install_snapshot_for(peer, now)
             return [self._append_entries_for(peer)]
         return []
+
+    def _handle_pre_vote_response(self, msg: Message, now: float) -> list[Message]:
+        # Ahead of the general term rule: a yes comes from a node whose term may be
+        # behind ours, and that is fine, since it was asked about the next one.
+        if msg["term"] > self.current_term:
+            # A real higher term, and the only one this node learns from a pre-vote.
+            self._become_follower(msg["term"], now)
+            self._flush()
+            return []
+        if self.state != PRE_CANDIDATE or msg["for_term"] != self.current_term + 1 or not msg["vote_granted"]:
+            return []
+        self.votes.add(msg["from"])
+        if len(self.votes) < self.majority:
+            return []
+        requests = self._start_election(now)
+        self._flush()  # the new term and the vote for itself, as in tick()
+        return requests
 
     def _advance_commit(self) -> None:
         # The highest index stored on a majority. Only entries from the current term

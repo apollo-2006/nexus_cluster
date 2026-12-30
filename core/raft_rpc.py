@@ -25,6 +25,30 @@ class RaftRPC:
         return {"rpc_type": "RequestVoteResponse", "term": term, "vote_granted": vote_granted, "from": voter_id}
 
     @staticmethod
+    def pre_vote(term: int, candidate_id: int, last_log_index: int, last_log_term: int) -> Dict[str, Any]:
+        """Asks whether a real election would be won, before starting one.
+
+        term is the term the candidate would stand for, one past its own. Nothing
+        changes on either side: the receiver keeps its term and its vote, and the
+        sender does not move to that term unless a majority says yes (section 9.6
+        of Ongaro's thesis).
+        """
+        return {
+            "rpc_type": "PreVote",
+            "term": term,
+            "candidate_id": candidate_id,
+            "last_log_index": last_log_index,
+            "last_log_term": last_log_term,
+        }
+
+    @staticmethod
+    def pre_vote_response(term: int, vote_granted: bool, voter_id: int, for_term: int) -> Dict[str, Any]:
+        """term is the voter's own; for_term echoes the one asked about, so a late
+        answer to an earlier round is not counted in this one."""
+        return {"rpc_type": "PreVoteResponse", "term": term, "vote_granted": vote_granted,
+                "from": voter_id, "for_term": for_term}
+
+    @staticmethod
     def append_entries(term: int, leader_id: int, prev_log_index: int, prev_log_term: int,
                        entries: List[Dict], leader_commit: int, read_round: int = 0) -> Dict[str, Any]:
         """Invoked by leader to replicate log entries and provide heartbeats.
