@@ -11,10 +11,12 @@ lost in core/node.py.
 import json
 import random
 
-from core.raft import LEADER, RaftNode, Timing
+from core.raft import LEADER, PRE_CANDIDATE, RaftNode, Timing
 from core.storage import MemoryStorage
 
 TYPE_SHORT = {
+    "PreVote": "pre?",
+    "PreVoteResponse": "pre",
     "RequestVote": "vote?",
     "RequestVoteResponse": "vote",
     "AppendEntries": "append",
@@ -109,8 +111,10 @@ class Cluster:
             if view != self._last[i] and i not in self.down:
                 if n.state == LEADER:
                     self._event(f"node {i} won the election for term {n.current_term}", "leader")
+                elif n.state == PRE_CANDIDATE:
+                    self._event(f"node {i} timed out and asks if it could win term {n.current_term + 1}", "candidate")
                 elif n.state == "candidate":
-                    self._event(f"node {i} timed out and stands for term {n.current_term}", "candidate")
+                    self._event(f"node {i} won the pre-vote and stands for term {n.current_term}", "candidate")
                 self._last[i] = view
 
     # ---------------------------------------------------------------- controls
