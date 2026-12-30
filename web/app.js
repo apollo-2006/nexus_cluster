@@ -96,7 +96,7 @@ function draw() {
     const [x1, y1] = pos(m.from), [x2, y2] = pos(m.to);
     const p = Math.min(1, m.progress);
     const x = x1 + (x2 - x1) * p, y = y1 + (y2 - y1) * p;
-    let color = m.type.startsWith('vote') ? '#8fb8e8' : m.heartbeat ? '#4b5b6e' : '#d9b98a';
+    let color = m.type.startsWith('vote') || m.type.startsWith('pre') ? '#8fb8e8' : m.heartbeat ? '#4b5b6e' : '#d9b98a';
     if (m.doomed) color = '#ef8a8a';
     const r = m.kind === 'request' ? 5 : 3.5;
     parts.push(`<circle cx="${x}" cy="${y}" r="${r}" fill="${color}" opacity="${m.doomed ? 0.55 : 0.95}"/>`);
@@ -105,8 +105,9 @@ function draw() {
   for (const n of snap.nodes) {
     const [x, y] = pos(n.id);
     const leader = n.state === 'leader' && !n.down;
-    const fill = n.down ? '#141a22' : leader ? 'rgba(217,185,138,.18)' : n.state === 'candidate' ? 'rgba(143,184,232,.18)' : '#0d131d';
-    const stroke = n.down ? '#3a4a5e' : leader ? '#d9b98a' : n.state === 'candidate' ? '#8fb8e8' : '#2a3a4c';
+    const pre = n.state === 'pre-candidate';
+    const fill = n.down ? '#141a22' : leader ? 'rgba(217,185,138,.18)' : n.state === 'candidate' ? 'rgba(143,184,232,.18)' : pre ? 'rgba(143,184,232,.07)' : '#0d131d';
+    const stroke = n.down ? '#3a4a5e' : leader ? '#d9b98a' : n.state === 'candidate' ? '#8fb8e8' : pre ? 'rgba(143,184,232,.55)' : '#2a3a4c';
     const frac = n.down || leader ? 0 : Math.max(0, Math.min(1, n.timeout / n.timeoutSpan));
     const arc = 2 * Math.PI * (NODE_R + 7);
     parts.push(`<g class="node" data-node="${n.id}" role="button" aria-label="node ${n.id}, ${n.down ? 'crashed, click to restart' : n.state + ', click to crash'}">

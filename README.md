@@ -40,6 +40,13 @@ one decision is what lets the same file run in three places:
   timeout becomes a candidate: it increments the term, votes for itself and asks every
   peer for a vote. A fresh timeout is drawn for every election. A fixed one makes two
   nodes that split a vote wake in the same order next term and split it again.
+* **Pre-vote.** Before any of that, the node asks every peer whether it *would* vote for
+  it in the next term, without moving to that term or casting anything. A peer says yes
+  only if the asker's log is at least as up to date as its own and it has not heard from a
+  leader for a minimum election timeout. Only a majority of yeses starts the real
+  election. Without it, a node cut off on its own times out again and again, raises its
+  term each time, and when it reconnects the first message it sends makes a healthy leader
+  step down. Section 9.6 of Ongaro's thesis.
 * **Voting.** A node grants at most one vote per term, and only to a candidate whose log
   is at least as up to date as its own (a later last term, or the same term and at least
   as long). That rule is why an elected leader always already holds every committed entry.
@@ -164,11 +171,18 @@ twice in one term, a node caught up by `InstallSnapshot` after the entries it mi
 compacted away, and a partitioned leader that refuses a read it can no longer prove is
 current. Ten more seeds run the whole chaos loop with compaction switched on.
 
+Pre-vote has its own: a follower cut off alone for 3 seconds and then reconnected must
+come back on the leader's term and leave that leader in place. Without pre-vote that
+failed on every one of 100 seeds, the loner coming back 12.8 terms ahead on average; with
+it, on none. Over the 40 chaos seeds the highest term reached falls from 20.7 to 4.4 on
+average.
+
 To check the tests can fail, each safety rule was deleted from `raft.py` in turn: voting
 twice per term, skipping the up-to-date log check, accepting stale-term `AppendEntries`,
 skipping the previous-entry consistency check, dropping the new-leader no-op, using a
 fixed election timeout, committing old-term entries by count, and truncating logs
-unconditionally. The random simulation caught six of the eight. The last two need
+unconditionally. Pre-vote was checked the same way later: going straight to an election
+fails the reconnect test, and so does granting a pre-vote while a leader is still heard. The random simulation caught six of the eight. The last two need
 message orderings it almost never produces, so each has a direct test on hand-built
 state, and all eight are now caught.
 
@@ -208,8 +222,8 @@ the file storage the order of the syncs is argued for in the comments, not teste
 ## Layout
 
 ```
-core/raft.py              the algorithm: elections, replication, commitment, snapshots
-core/raft_rpc.py          RequestVote / AppendEntries / InstallSnapshot payloads
+core/raft.py              the algorithm: pre-vote, elections, replication, commitment, snapshots
+core/raft_rpc.py          PreVote / RequestVote / AppendEntries / InstallSnapshot payloads
 core/storage.py           stable storage: files, memory, or nothing
 core/nexus_storage.py     stable storage and the store itself, in one nexus_db
 core/nexus.py             the nexus_db shared library through ctypes
@@ -227,9 +241,13 @@ web/                      the Pyodide demo
 
 * **Fixed membership.** Five nodes on hardcoded ports; no joint consensus for adding or
   removing one.
-* **No pre-vote.** A node that comes back from a partition raises the term of the whole
-  cluster and forces an election it cannot win, which costs an election timeout of
-  availability for nothing.
+* **Pre-vote makes failover a little slower.** One extra round trip, and a peer that heard
+  the old leader's last heartbeat a few milliseconds later than the node that timed out
+  says no, so that node waits out another timeout. In the simulation with 150 to 300 ms
+  timeouts, a crashed leader is replaced in 210 ms at the median and 420 ms at p95,
+  against 185 and 300 without it. There is no check-quorum either: a leader cut off from
+  the majority keeps believing it leads until it hears a higher term, though it can
+  neither commit nor answer a read.
 * **Snapshots are sent whole.** The paper chunks `InstallSnapshot`; here the state goes in
   one message, which is fine while a state machine is a few thousand keys and would not be
   beyond that.
